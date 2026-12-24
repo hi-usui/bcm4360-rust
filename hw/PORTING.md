@@ -116,7 +116,11 @@ further b43-next functions (power save, TX A-MSDUs, AP mode).
     (`b43_setup_bands()` fills them, the glue registers them);
   * a station's `struct b43_sta` (its `drv_priv`) → a row of
     `dev.sta_info`, found by address (`b43_sta_find()`); `b43_op_sta_state()`
-    adds and removes it;
+    adds and removes it, and keeps it when mac80211 adds the station again
+    without removing it (`ieee80211_reconfig()`), as C keeps `drv_priv`;
+  * work items the hardware layer asks for → flags the glue acts on
+    (`dev.restart_pending`: the glue's restart work, which has mac80211
+    restart the device; `dev.txpower_adjust_pending`);
   * `struct ieee80211_tx_info` → `TxInfo`, with the frame's frame control,
     sequence control, receiver, TID and queue, which the TX status path
     reads from the `sk_buff` in C;

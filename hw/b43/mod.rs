@@ -29,6 +29,7 @@ pub mod ppr;
 pub mod radio_2069;
 pub mod tables_phy_ac;
 pub mod ops;
+pub mod wowl;
 pub mod xmit;
 
 pub use beacon::*;
@@ -51,6 +52,7 @@ pub use regs::*;
 pub use tables_phy_ac::*;
 pub use types::*;
 pub use ops::*;
+pub use wowl::*;
 pub use xmit::*;
 
 pub use crate::hw::bcma::{self, Bus, ClkMode, Sprom, SpromRxgains};
@@ -506,6 +508,13 @@ pub struct Dev {
     pub irq_mask: u32,
     pub noisecalc: NoiseCalculation,
     pub mac_suspended: i32,
+    /// Not in b43-next: the microcode did not answer the last suspend
+    /// request (`b43_mac_request_suspend()`), or is the wake microcode,
+    /// which answers none. `b43_wireless_core_exit()` then leaves the PHY
+    /// alone: the microcode may be in the middle of a PHY or radio access,
+    /// or have the PHY powered down, and an access the PHY never answers
+    /// wedges the backplane and, with it, the host's PCIe link.
+    pub mac_unresponsive: bool,
     pub periodic_state: u32,
     pub cac_pending: bool,
     pub tuned_chandef: ChanDef,
@@ -514,6 +523,8 @@ pub struct Dev {
     pub ktp: u16,
     pub key: [Key; (B43_NR_GROUP_KEYS * 2 + B43_NR_PAIRWISE_KEYS) as usize],
     pub fw: Firmware,
+    /// The wake microcode (`wowl.rs`; not in b43-next).
+    pub wowl_fw: WakeFirmware,
     /// `dev->fw.layout`
     pub fw_layout: &'static FwLayout,
     pub mhfs: [u16; 5],
@@ -625,6 +636,7 @@ impl Dev {
             addr_of_mut!((*p).bus).write(bus);
             addr_of_mut!((*p).txfifo_blocks).write(&[]);
             addr_of_mut!((*p).fw).write(Firmware::default());
+            addr_of_mut!((*p).wowl_fw).write(WakeFirmware::default());
             addr_of_mut!((*p).fw_layout).write(&B43_FW_LAYOUT_AC_784);
         }
         // SAFETY: every field is now valid.

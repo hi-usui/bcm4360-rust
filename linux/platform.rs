@@ -5,8 +5,8 @@
 
 use crate::glue::Wl;
 use crate::hw::b43::{
-    DmaMem, Ieee80211TxRate, RxStatus, TxInfo, IEEE80211_TX_STAT_ACK, RX_FLAG_DECRYPTED, RX_FLAG_FAILED_FCS_CRC,
-    RX_FLAG_FAILED_PLCP_CRC,
+    DmaMem, Ieee80211TxRate, RxStatus, TxInfo, WowlResult, IEEE80211_TX_STAT_ACK, RX_FLAG_DECRYPTED,
+    RX_FLAG_FAILED_FCS_CRC, RX_FLAG_FAILED_PLCP_CRC,
 };
 use crate::hw::bcma::regs::{
     BCMN_CORE_CHIPCOMMON, BCMN_CORE_PCIE, BCMN_CORE_SIZE, BCMN_PCIE2_BAR0_WIN2, BCMN_PCI_BAR0_WIN, BCMN_PCI_BAR0_WIN2,
@@ -30,6 +30,12 @@ pub enum Level {
 
 /// Debug messages are only printed with the `debug` module parameter.
 pub static mut DEBUG: bool = false;
+
+/// The `debug` module parameter.
+pub fn debug() -> bool {
+    // SAFETY: a plain flag set once at module load.
+    unsafe { DEBUG }
+}
 
 pub fn log(level: Level, args: fmt::Arguments<'_>) {
     match level {
@@ -117,6 +123,11 @@ pub struct Wowlan {
     /// Replies sent, and acknowledged by the AP.
     pub replies: u32,
     pub acked: u32,
+    /// Suspend to RAM: the wake microcode watches the air
+    /// (`b43::b43_wowl_enable()`), not the driver.
+    pub deep: bool,
+    /// What the wake microcode left, once it is stopped.
+    pub deep_result: Option<WowlResult>,
 }
 
 impl Wowlan {
@@ -137,6 +148,8 @@ impl Wowlan {
             addr_of_mut!((*p).keys).write([None; 8]);
             addr_of_mut!((*p).replies).write(0);
             addr_of_mut!((*p).acked).write(0);
+            addr_of_mut!((*p).deep).write(false);
+            addr_of_mut!((*p).deep_result).write(None);
             Some(b.assume_init())
         }
     }
@@ -246,6 +259,27 @@ impl Io {
     /// they are the hardware's defaults.
     pub fn unmap(&mut self) {
         self.mapped = 0;
+    }
+
+    /// Not in bcma-next: the chip reset by the PCI core (the card has no
+    /// function level reset: a reset of its link, in a VM QEMU's of the
+    /// card), its configuration space saved and restored around it.
+    /// `locked`: the caller holds the device lock (a PM or probe callback);
+    /// otherwise the reset is not done if another holds it. 0 or the error.
+    pub fn pci_reset(&mut self, locked: bool) -> i32 {
+        // SAFETY: pdev is the bound device; the driver does not touch it
+        // during the reset.
+        let e = unsafe {
+            if locked {
+                sys::pci_reset_function_locked(self.pdev)
+            } else {
+                sys::pci_try_reset_function(self.pdev)
+            }
+        };
+        if e == 0 {
+            self.unmap();
+        }
+        e
     }
 
     /// The association and its keys are gone.
@@ -366,6 +400,16 @@ impl Io {
     pub fn pcie_set_readrq(&mut self, size: u32) -> i32 {
         // SAFETY: pdev is bound.
         unsafe { sys::pcie_set_readrq(self.pdev, size as i32) }
+    }
+    /// The configuration space kept, and written back, around a reset of
+    /// the chip from within (`Bus::chip_reset()`).
+    pub fn pci_save_state(&mut self) {
+        // SAFETY: pdev is bound.
+        unsafe { sys::pci_save_state(self.pdev) };
+    }
+    pub fn pci_restore_state(&mut self) {
+        // SAFETY: pdev is bound; its state was saved.
+        unsafe { sys::pci_restore_state(self.pdev) };
     }
 
     pub fn udelay(&mut self, us: u32) {

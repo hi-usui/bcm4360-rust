@@ -38,8 +38,9 @@ extern "C" {
 /// `IRQF_ONESHOT`, `IRQF_NO_SUSPEND`
 pub const IRQF_ONESHOT: core::ffi::c_ulong = 0x0000_2000;
 pub const IRQF_NO_SUSPEND: core::ffi::c_ulong = 0x0000_4000;
-/// `PM_SUSPEND_TO_IDLE`
+/// `PM_SUSPEND_TO_IDLE`, `PM_SUSPEND_MEM`
 pub const PM_SUSPEND_TO_IDLE: suspend_state_t = 1;
+pub const PM_SUSPEND_MEM: suspend_state_t = 3;
 /// `enum wiphy_wowlan_support_flags`
 pub const WIPHY_WOWLAN_ANY: u32 = 1 << 0;
 pub const WIPHY_WOWLAN_MAGIC_PKT: u32 = 1 << 1;

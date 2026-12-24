@@ -78,6 +78,9 @@ pub struct DrvCc {
 pub struct DrvPcie2 {
     pub core: Option<usize>,
     pub reqsize: u32,
+    /// `PCIE2_CLKC_SPERST | PCIE2_CLKC_DISSPROMLD` before
+    /// `Bus::pcie2_survive_perst()` set them.
+    pub clkc_saved: u32,
 }
 
 /// `enum bcmn_clkmode`
@@ -98,6 +101,10 @@ pub struct Bus {
     pub drv_pcie2: DrvPcie2,
     pub sprom: Sprom,
     pub host_is_pcie2: bool,
+    /// Not in bcma-next: a core kept backplane transactions pending and was
+    /// not reset (`core_disable()`); no core is reset or enabled any more
+    /// until the chip is reset (`chip_reset()`).
+    pub wedged: bool,
 }
 
 impl Bus {
@@ -112,6 +119,7 @@ impl Bus {
             drv_pcie2: DrvPcie2::default(),
             sprom: Sprom::zeroed(),
             host_is_pcie2: false,
+            wedged: false,
         }
     }
 
@@ -558,10 +566,25 @@ impl Bus {
 
     /// `bcmn_core_disable`
     pub fn core_disable(&mut self, core: usize, flags: u32) {
-        if self.aread32(core, BCMN_RESET_CTL) & BCMN_RESET_CTL_RESET != 0 {
+        if self.wedged || self.aread32(core, BCMN_RESET_CTL) & BCMN_RESET_CTL_RESET != 0 {
             return;
         }
-        self.core_wait_value(core, BCMN_RESET_ST, !0, 0, 300);
+        if !self.core_wait_value(core, BCMN_RESET_ST, !0, 0, 300) {
+            // Not in bcma-next, which resets the core all the same: with a
+            // transaction pending (a DMA engine that does not stop), the
+            // reset wedges the backplane, and with it the PCIe link: the
+            // host's next access to the chip never completes, which can
+            // stall the host itself. Only a reset of the whole chip clears
+            // it.
+            let st = self.aread32(core, BCMN_RESET_ST);
+            hw_err!(
+                "bcma: core 0x{:03X} keeps backplane transactions pending (0x{:x}): not reset; the chip must be reset\n",
+                self.cores[core].id.id,
+                st
+            );
+            self.wedged = true;
+            return;
+        }
         self.awrite32(core, BCMN_RESET_CTL, BCMN_RESET_CTL_RESET);
         self.aread32(core, BCMN_RESET_CTL);
         self.io.udelay(1);
@@ -573,6 +596,9 @@ impl Bus {
     /// `bcmn_core_enable`
     pub fn core_enable(&mut self, core: usize, flags: u32) {
         self.core_disable(core, flags);
+        if self.wedged {
+            return;
+        }
         self.awrite32(core, BCMN_IOCTL, BCMN_IOCTL_CLK | BCMN_IOCTL_FGC | flags);
         self.aread32(core, BCMN_IOCTL);
         self.awrite32(core, BCMN_RESET_CTL, 0);
@@ -944,6 +970,88 @@ impl Bus {
         // pciedev_crwlpciegen2_182
         self.pcie2_write32(BCMN_CORE_PCIE2_CONFIGINDADDR, PCIE2_SBMBX);
         self.pcie2_write32(BCMN_CORE_PCIE2_CONFIGINDDATA, 1);
+    }
+
+    /// Not in bcma-next: with `on`, the chip keeps running through PERST#
+    /// and loads no SPROM after it (`PCIE2_CLKC_SPERST |
+    /// PCIE2_CLKC_DISSPROMLD`), for wake on WLAN in suspend to RAM;
+    /// without, the bits are as they were. Returns the register as it was.
+    pub fn pcie2_survive_perst(&mut self, on: bool) -> u32 {
+        const BITS: u32 = PCIE2_CLKC_SPERST | PCIE2_CLKC_DISSPROMLD;
+        if self.drv_pcie2.core.is_none() {
+            return 0;
+        }
+        let v = self.pcie2_read32(BCMN_CORE_PCIE2_CLK_CONTROL);
+        let new = if on {
+            self.drv_pcie2.clkc_saved = v & BITS;
+            v | BITS
+        } else {
+            (v & !BITS) | self.drv_pcie2.clkc_saved
+        };
+        self.pcie2_write32(BCMN_CORE_PCIE2_CLK_CONTROL, new);
+        self.pcie2_read32(BCMN_CORE_PCIE2_CLK_CONTROL);
+        v
+    }
+
+    /// Not in bcma-next: the PCIe core set up again (`core_pcie2_init()`),
+    /// the rest of the chip untouched. After the host's PERST# or a reset
+    /// of the link, which the chip survived (`pcie2_survive_perst()`), the
+    /// PCIe core is back at its defaults: on chip revision 3 it no longer
+    /// asks for the HT clock, which the other cores' registers need.
+    pub fn pcie2_resume(&mut self) {
+        if self.drv_pcie2.core.is_some() {
+            self.core_pcie2_init();
+        }
+    }
+
+    /// Not in bcma-next: the chip reset from within by the PMU watchdog, as
+    /// Broadcom's driver resets this chip (0x4360 revision 3 and earlier)
+    /// at bring-up and after a wake when it uses its offload firmware, and
+    /// as brcmfmac resets its chips, while the PCIe link stays up. What it
+    /// resets is not documented: it did not leave the 802.11 core ready for
+    /// a microcode by itself (`b43_wowl_disable()` resets that core first).
+    /// The PCI configuration space is written back after it, then the bus
+    /// set up again as after a loss of power (`bus_resume()`). False, the
+    /// bus untouched since, if the chip does not answer afterwards.
+    pub fn chip_reset(&mut self) -> bool {
+        self.io.pci_save_state();
+        // Two ILP ticks, at once (bcma_chipco_watchdog_timer_set(cc, 1)).
+        self.cc_write32(BCMN_CC_PMU_WATCHDOG, 2);
+        // Broadcom waits 20 ms, brcmfmac 100 ms.
+        self.io.msleep(100);
+        self.io.pci_restore_state();
+        // The BAR0 window may be back at its default.
+        self.io.unmap();
+        let id = self.cc_read32(BCMN_CC_ID);
+        if id & BCMN_CC_ID_ID != self.chipinfo.id as u32 {
+            hw_err!("bcma: the chip does not answer after its reset (ID 0x{:08x})\n", id);
+            return false;
+        }
+        self.wedged = false;
+        self.bus_resume();
+        hw_dbg!("bcma: chip reset\n");
+        true
+    }
+
+    /// Not in bcma-next, which never sets `SPERST`: set at probe, it is
+    /// left from a suspend to RAM with wake on WLAN that did not end (the
+    /// system crashed or rebooted while armed), and the chip would survive
+    /// every PERST# from then on. It is cleared with the `DISSPROMLD`
+    /// `pcie2_survive_perst()` set with it, but where `core_pcie2_init()`
+    /// sets that for its WAR. Returns the register as found if it did.
+    pub fn pcie2_survive_perst_leftover(&mut self) -> Option<u32> {
+        self.drv_pcie2.core?;
+        let v = self.pcie2_read32(BCMN_CORE_PCIE2_CLK_CONTROL);
+        if v & PCIE2_CLKC_SPERST == 0 {
+            return None;
+        }
+        let mut bits = PCIE2_CLKC_SPERST;
+        if !(self.chipinfo.id as u32 == BCMN_CHIP_ID_BCM4360 && self.chipinfo.rev > 3) {
+            bits |= PCIE2_CLKC_DISSPROMLD;
+        }
+        self.pcie2_write32(BCMN_CORE_PCIE2_CLK_CONTROL, v & !bits);
+        self.pcie2_read32(BCMN_CORE_PCIE2_CLK_CONTROL);
+        Some(v)
     }
 
     fn core_pcie2_war_delay_perst_enab(&mut self, enable: bool) -> u32 {

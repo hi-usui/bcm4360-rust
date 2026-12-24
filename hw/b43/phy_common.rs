@@ -150,6 +150,16 @@ pub fn b43_phy_exit(dev: &mut Dev) {
     // ops->exit is NULL on the AC-PHY.
 }
 
+/// Not in b43-next: what `b43_phy_exit()` leaves, without touching the
+/// PHY, whose core is then reset as it is (`dev.mac_unresponsive`) or the
+/// chip with it: `b43_phy_ac_down()`'s PMU request too, which the next
+/// init clears (`b43_phy_ac_op_software_rfkill()`).
+pub fn b43_phy_exit_untouched(dev: &mut Dev) {
+    dev.phy.radio_on = false;
+    dev.phy.do_full_init = true;
+    dev.phy.ac.status_mask |= B43_PHY_AC_STATE_PMU_REQ;
+}
+
 /// C: phy_common.c:163 — the AC-PHY has no supports_hwpctl op.
 pub fn b43_has_hardware_pctl(dev: &mut Dev) -> bool {
     if !dev.phy.hardware_power_control {

@@ -14,3 +14,11 @@ license. `make install` puts them in `/lib/firmware/b43/`.
 
 The driver is written for microcode 784; b43-next also runs 832 and 928,
 which this port does not.
+
+For wake on WLAN in suspend to RAM the driver also loads, if present,
+Broadcom's wake-on-WLAN microcode for the same core:
+`b43/ucode42_wowl.fw`, `b43/ucode42_aeswake.fw`, `b43/wakeac1initvals42.fw`
+and `b43/wakeac1bsinitvals42.fw`. They are not in this repository:
+`make wake-firmware` (`tools/wake-firmware.py`) extracts them from
+Broadcom's Windows driver 7.77.119.0, checking their hashes, and
+`make install` installs them when they are here.

@@ -39,6 +39,11 @@ pub fn b43_probe(dev: &mut Dev) -> i32 {
 /// C: main.c:7535. The caller runs `b43_op_config(dev, !0)` after it
 /// (outside the mutex in C) when this succeeds.
 pub fn b43_op_start(dev: &mut Dev) -> i32 {
+    // Not in b43-next: a wedged chip (`Bus::core_disable()`) is not touched.
+    if dev.bus.wedged {
+        hw_err!("The chip is wedged and must be reset first\n");
+        return -EIO;
+    }
     dev.bssid = [0; 6];
     dev.mac_addr = [0; 6];
     dev.filter_flags = 0;
@@ -74,6 +79,41 @@ pub fn b43_op_stop(dev: &mut Dev) {
     }
     b43_wireless_core_exit(dev);
     dev.radio_enabled = false;
+    // glue: C cancels the restart work with the device; the next start
+    // brings the core up anew.
+    dev.restart_pending = false;
+}
+
+/// The interface forgotten as if mac80211 had removed it, the device
+/// stopped, for mac80211 to add it again when it sets the device up anew
+/// (`ieee80211_reconfig()`). Its stations keep their rows but for the BAR
+/// bookkeeping of their block ack sessions: the frames it follows were
+/// dropped with the DMA rings.
+pub fn b43_forget_interface(dev: &mut Dev) {
+    dev.operating = false;
+    dev.vif.present = false;
+    dev.ps_enabled = false;
+    dev.mac_addr = [0; 6];
+    for s in dev.sta_info.iter_mut() {
+        s.ampdu_bar = [AmpduBar::ZERO; IEEE80211_NUM_TIDS];
+    }
+}
+
+/// The restart `b43_controller_restart()` asks for. C's restart work
+/// (`b43_chip_reset()`) takes the core down and up again itself, which
+/// clears the key memory (`b43_security_init()`) while mac80211 holds the
+/// keys as in the hardware. The glue has mac80211 restart the device
+/// instead (`ieee80211_restart_hw()`), which starts it again and adds the
+/// interface, its station and the keys; here it is stopped and the
+/// interface forgotten for that. True if the device was up.
+pub fn b43_restart_prepare(dev: &mut Dev) -> bool {
+    let up = dev.restart_pending && b43_status(dev) >= B43_STAT_INITIALIZED;
+    dev.restart_pending = false;
+    if up {
+        b43_op_stop(dev);
+        b43_forget_interface(dev);
+    }
+    up
 }
 
 /// C: main.c:5763. `dev.conf` holds `hw->conf`.
@@ -457,6 +497,8 @@ pub fn b43_periodic_work(dev: &mut Dev) -> u32 {
         return 0;
     }
     do_periodic_work(dev);
+    // Not in b43-next.
+    b43_dma_tx_watchdog(dev);
     dev.periodic_state = dev.periodic_state.wrapping_add(1);
     if b43_periodic_ticks_per_15sec(dev) > 1 {
         1000
@@ -607,11 +649,16 @@ pub const IEEE80211_STA_NONE: u32 = 1;
 /// C: main.c:7627, for a station interface on the AC core: the CCK
 /// reception and the beamforming links are the HT-PHY's and an AP's.
 // glue: C keeps struct b43_sta in the station's drv_priv, which mac80211
-// zeroes when it adds the station; here it is a row of dev.sta_info, taken
-// when the station is added and freed when it is removed.
+// zeroes when it allocates the station; here it is a row of dev.sta_info,
+// taken when the station is added and freed when it is removed. A station
+// mac80211 adds again without removing it, when it reconfigures the device
+// (ieee80211_reconfig()), keeps its row as its drv_priv.
 pub fn b43_op_sta_state(dev: &mut Dev, addr: &[u8; 6], old_state: u32, new_state: u32) -> i32 {
     if old_state == IEEE80211_STA_NOTEXIST && new_state == IEEE80211_STA_NONE {
-        if let Some(i) = b43_sta_find_idx(dev, addr).or_else(|| dev.sta_info.iter().position(|s| !s.present)) {
+        if b43_sta_find_idx(dev, addr).is_some() {
+            return 0;
+        }
+        if let Some(i) = dev.sta_info.iter().position(|s| !s.present) {
             dev.sta_info[i] = StaInfo { present: true, addr: *addr, ..StaInfo::ZERO };
         } else {
             hw_warn!("No room for station {:02x?}\n", addr);

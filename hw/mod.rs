@@ -9,7 +9,8 @@
 //!
 //! Naming: a C function `b43_foo()` / `bcmn_foo()` is `foo()` here, in the
 //! module named after its C file, so the C source stays the reference.
-//! `wowlan` and `crypto` are not ports: b43-next has no wake on WLAN.
+//! `wowlan`, `crypto` and `b43/wowl.rs` are not ports: b43-next has no wake
+//! on WLAN.
 
 #![allow(dead_code)]
 #![allow(clippy::all)]

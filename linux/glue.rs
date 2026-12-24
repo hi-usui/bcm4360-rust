@@ -81,7 +81,11 @@ pub struct Wl {
     tx_work: sys::work_struct,
     /// `dev->periodic_work`
     periodic_work: sys::delayed_work,
+    /// `dev->restart_work` (`b43_controller_restart()`)
+    restart_work: sys::work_struct,
     fw: [*const sys::firmware; 3],
+    /// The wake microcode's files, each null if missing (`WAKE_FW_NAMES`).
+    wake_fw: [*const sys::firmware; 4],
     channels: [sys::ieee80211_channel; 14],
     channels_5ghz: [sys::ieee80211_channel; CHANNELS_5GHZ.len()],
     rates: [sys::ieee80211_rate; 12],
@@ -100,7 +104,79 @@ fn with_dev<R>(wl: &Wl, f: impl FnOnce(&mut Dev) -> R) -> R {
     if dev.txpower_adjust_pending {
         b43::b43_txpower_adjust_work(dev);
     }
+    restart_check(wl, dev);
     r
+}
+
+/// Queues the restart work when `b43_controller_restart()` asked for it;
+/// queued already, it is not queued twice.
+fn restart_check(wl: &Wl, dev: &Dev) {
+    let wlp = dev.bus.io.wl;
+    if dev.restart_pending && wl.registered && !wlp.is_null() {
+        // SAFETY: wlp is wl, registered with mac80211: its workqueue is up.
+        unsafe { sys::ieee80211_queue_work(wl.hw, addr_of_mut!((*wlp).restart_work)) };
+    }
+}
+
+/// `b43_chip_reset()` by mac80211's restart: the device stopped and its
+/// interface forgotten (`b43::b43_restart_prepare()`), mac80211 starts it
+/// and sets it up again, the interface, its station and the keys
+/// (`ieee80211_restart_hw()`). The frames in the queues are dropped.
+unsafe extern "C" fn restart_work(work: *mut sys::work_struct) {
+    // SAFETY: the work is embedded in a live Wl.
+    let wlp = unsafe { work.cast::<u8>().sub(core::mem::offset_of!(Wl, restart_work)).cast::<Wl>() };
+    // SAFETY: as above.
+    let wl = unsafe { &*wlp };
+    {
+        let _g = wl.lock.lock();
+        // SAFETY: under the mutex.
+        if !unsafe { (*wl.dev).restart_pending } {
+            return;
+        }
+    }
+    // Stopped before the device, outside the mutex: op_start() queues the
+    // periodic work again.
+    // SAFETY: the works belong to wl.
+    unsafe {
+        sys::cancel_delayed_work_sync(addr_of_mut!((*wlp).periodic_work));
+        sys::cancel_work_sync(addr_of_mut!((*wlp).tx_work));
+    }
+    let up = with_dev(wl, |dev| {
+        let up = b43::b43_restart_prepare(dev);
+        if up {
+            dev.bus.io.forget_keys();
+            // mac80211 stops its queues; its restart work starts the
+            // device once the mutex is free (op_start()).
+            // SAFETY: the hw is registered (restart_check()).
+            unsafe { sys::ieee80211_restart_hw(wl.hw) };
+        }
+        up
+    });
+    while let Some(skb) = wl.txq.lock().pop() {
+        // SAFETY: frames we hold.
+        unsafe { sys::ieee80211_free_txskb(wl.hw, skb) };
+    }
+    if up {
+        pr_info!("Controller stopped: mac80211 restarts it\n");
+    }
+}
+
+/// Not in b43-next: the chip reset and its bus set up again,
+/// from within (`Bus::chip_reset()`), or else by the PCI core
+/// (`Io::pci_reset()`; `locked`: the caller holds the device lock). The
+/// device is down. True if done.
+fn chip_reset(dev: &mut Dev, locked: bool) -> bool {
+    if dev.bus.chip_reset() {
+        return true;
+    }
+    let e = dev.bus.io.pci_reset(locked);
+    if e != 0 {
+        pr_err!("Chip reset failed ({}): reset the PCI device and reload the driver\n", e);
+        return false;
+    }
+    dev.bus.wedged = false;
+    dev.bus.bus_resume();
+    true
 }
 
 /// The glue state of a mac80211 hw (`hw->priv` holds a pointer to it).
@@ -214,6 +290,7 @@ unsafe extern "C" fn tx_work(work: *mut sys::work_struct) {
             platform::tx_info_put_rates(skb, &info);
         }
     }
+    restart_check(wl, dev);
 }
 
 /// `TIMER_IRQSAFE`
@@ -335,6 +412,18 @@ unsafe extern "C" fn op_start(hw: *mut sys::ieee80211_hw) -> c_int {
     // SAFETY: mac80211 callback on our hw.
     let wl = unsafe { hw_to_wl(hw) };
     let err = with_dev(wl, |dev| {
+        // Still up: mac80211 restarts the device without the driver asking
+        // (ieee80211_restart_hw(), as debugfs `reset` does), and adds the
+        // interface, its station and the keys again after this.
+        if b43::b43_status(dev) >= b43::B43_STAT_INITIALIZED {
+            dev.restart_pending = true;
+            b43::b43_restart_prepare(dev);
+            dev.bus.io.forget_keys();
+        }
+        if dev.bus.wedged {
+            pr_warn!("Resetting the wedged chip\n");
+            chip_reset(dev, false);
+        }
         // SAFETY: hw is live.
         unsafe { conf_sync(dev, hw) };
         channels_sync(wl, dev);
@@ -344,9 +433,11 @@ unsafe extern "C" fn op_start(hw: *mut sys::ieee80211_hw) -> c_int {
         pr_err!("start failed: {}\n", err);
         return err;
     }
-    // SAFETY: as above. b43_wireless_core_start() queues the periodic work
-    // after a second (the AC-PHY has 1-second work).
+    // SAFETY: as above. b43_wireless_core_start() wakes the queues, those
+    // a full DMA ring stopped included, and queues the periodic work after
+    // a second (the AC-PHY has 1-second work).
     unsafe {
+        sys::ieee80211_wake_queues(hw);
         op_config(hw, -1, !0);
         queue_periodic_work(hw_to_wlp(hw), 1000);
     }
@@ -606,10 +697,11 @@ unsafe extern "C" fn op_set_rts_threshold(_hw: *mut sys::ieee80211_hw, _radio_id
 /// Wake on WLAN (not in b43-next): the station stays associated through
 /// suspend to idle, its radio and interrupt thread running, and
 /// `platform::Io::rx_deliver()` wakes the system on a trigger and answers
-/// the AP's group key handshake (`wowlan_rekeyed()`). 1, for mac80211's
-/// usual suspend (disconnect and stop), when WoWLAN is off, the device may
-/// not wake the system, the station is not associated, or the system
-/// sleeps deeper than suspend to idle, where the thread stops.
+/// the AP's group key handshake (`wowlan_rekeyed()`). In suspend to RAM,
+/// where the thread stops, the wake microcode does instead
+/// (`op_suspend_deep()`). 1, for mac80211's usual suspend (disconnect and
+/// stop), when WoWLAN is off, the device may not wake the system, the
+/// station is not associated, or the system sleeps deeper still.
 unsafe extern "C" fn op_suspend(hw: *mut sys::ieee80211_hw, wowlan: *mut sys::cfg80211_wowlan) -> c_int {
     // SAFETY: mac80211 callback on our hw; wowlan and its patterns are
     // valid or null.
@@ -617,7 +709,13 @@ unsafe extern "C" fn op_suspend(hw: *mut sys::ieee80211_hw, wowlan: *mut sys::cf
         let wlp = hw_to_wlp(hw);
         let wl = &*wlp;
         let target = (&raw const sys::pm_suspend_target_state).read();
-        if wowlan.is_null() || target != sys::PM_SUSPEND_TO_IDLE || (*wl.pdev).dev.power.wakeup.is_null() {
+        if wowlan.is_null() || (*wl.pdev).dev.power.wakeup.is_null() {
+            return 1;
+        }
+        if target == sys::PM_SUSPEND_MEM {
+            return op_suspend_deep(wlp, &*wowlan);
+        }
+        if target != sys::PM_SUSPEND_TO_IDLE {
             return 1;
         }
         let w = &*wowlan;
@@ -661,6 +759,117 @@ unsafe extern "C" fn op_suspend(hw: *mut sys::ieee80211_hw, wowlan: *mut sys::cf
         sys::cancel_delayed_work_sync(addr_of_mut!((*wlp).periodic_work));
         0
     }
+}
+
+/// Wake on WLAN in suspend to RAM: the wake microcode
+/// (`b43::b43_wowl_enable()`) keeps the station associated, the card
+/// powered through the host's PERST#, and signals PME on a magic packet,
+/// the loss of the association, an EAP identity request, a 4-way handshake
+/// or a group key handshake it cannot answer. Patterns are not matched
+/// there. It needs the wake microcode, and the association's pairwise key
+/// in the hardware if it has keys (AES-CCMP).
+unsafe fn op_suspend_deep(wlp: *mut Wl, w: &sys::cfg80211_wowlan) -> c_int {
+    // SAFETY: wl is live; mac80211 is quiesced for the suspend.
+    let wl = unsafe { &*wlp };
+    let mut flags = 0;
+    if w.magic_pkt || w.any {
+        flags |= b43::WOWL_MAGIC;
+    }
+    if w.disconnect || w.any {
+        flags |= b43::WOWL_DIS | b43::WOWL_BCN | b43::WOWL_RETR;
+    }
+    if w.eap_identity_req || w.any {
+        flags |= b43::WOWL_EAPID;
+    }
+    if w.four_way_handshake || w.any {
+        flags |= b43::WOWL_M1;
+    }
+    if w.gtk_rekey_failure || w.any {
+        flags |= b43::WOWL_GTK_FAILURE;
+    }
+    if flags == 0 {
+        pr_info!("WoWLAN: patterns are not matched in suspend to RAM\n");
+        return 1;
+    }
+    let cfg = with_dev(wl, |dev| {
+        let io = &dev.bus.io;
+        if !dev.vif.assoc || !dev.wowl_fw.ok() || (io.keyed && io.ptk.is_null()) {
+            return None;
+        }
+        // SAFETY: mac80211 keeps the PTK until it disables it, after
+        // resume; tx_pn is the last packet number it gave.
+        let tx_pn = if io.ptk.is_null() {
+            0
+        } else {
+            unsafe { AtomicI64::from_ptr(addr_of_mut!((*io.ptk).tx_pn.counter)).load(Ordering::SeqCst) as u64 + 1 }
+        };
+        Some(b43::WowlConfig {
+            flags,
+            addr: dev.vif.addr,
+            bssid: dev.vif.bssid,
+            aid: dev.vif.aid,
+            dtim_period: dev.vif.dtim_period,
+            tx_pn,
+        })
+    });
+    let Some(cfg) = cfg else {
+        pr_info!("WoWLAN: no wake microcode, or no keys it can use: disconnecting for suspend to RAM\n");
+        return 1;
+    };
+    if w.n_patterns > 0 {
+        pr_warn!("WoWLAN: patterns are not matched in suspend to RAM\n");
+    }
+    // SAFETY: the works belong to wl; cancelled without the mutex held.
+    // mac80211 has stopped and flushed the queues.
+    unsafe {
+        sys::cancel_delayed_work_sync(addr_of_mut!((*wlp).periodic_work));
+        sys::cancel_work_sync(addr_of_mut!((*wlp).tx_work));
+        while let Some(skb) = wl.txq.lock().pop() {
+            sys::ieee80211_free_txskb(wl.hw, skb);
+        }
+    }
+    let err = with_dev(wl, |dev| {
+        let ptk = dev.bus.io.ptk;
+        let Some(mut b) = platform::Wowlan::boxed(None, ptk) else { return ENOMEM.to_errno() };
+        let err = b43::b43_wowl_enable(dev, &cfg);
+        if err == 0 {
+            b.deep = true;
+            b.triggers.addr = cfg.addr;
+            b.triggers.bssid = cfg.bssid;
+            b.triggers.mfp = dev.bus.io.mfp;
+            dev.bus.io.wowlan = Some(b);
+        }
+        err
+    });
+    if err != 0 {
+        pr_warn!("WoWLAN: wake microcode not armed ({}): disconnecting for suspend to RAM\n", err);
+        // Still running when it failed before stopping the device; else
+        // its core is reset, and op_stop() has nothing left to do.
+        if with_dev(wl, |dev| b43::b43_status(dev) >= b43::B43_STAT_STARTED) {
+            // SAFETY: wl is live and the device runs.
+            unsafe { queue_periodic_work(wlp, 1000) };
+        }
+        return 1;
+    }
+    0
+}
+
+/// The wake microcode stopped, once, and what it left kept for
+/// `op_resume()`: in `pci_resume()` after suspend to RAM, or in
+/// `op_resume()` when the suspend was cut short before the PCI device's.
+/// The chip is reset after it (`b43::b43_wowl_disable()`), its
+/// bus set up again (`chip_reset()`); `locked`: the caller holds the
+/// device lock. The result if it was not stopped already.
+fn wowl_deep_disarm(dev: &mut Dev, locked: bool) -> Option<b43::WowlResult> {
+    let pending = dev.bus.io.wowlan.as_ref().is_some_and(|w| w.deep && w.deep_result.is_none());
+    if !pending {
+        return None;
+    }
+    let r = b43::b43_wowl_disable(dev, |dev| chip_reset(dev, locked));
+    if let Some(w) = dev.bus.io.wowlan.as_mut() {
+        w.deep_result = Some(r);
+    }
+    Some(r)
 }
 
 /// A group key handshake answered while the system sleeps: the new GTK
@@ -764,12 +973,23 @@ unsafe fn wowlan_key_to_mac80211(wl: &Wl, k: &GroupKey) {
 /// mac80211 first, while frames still stop at the driver, the new replay
 /// counter to the supplicant; then the wakeup is reported to cfg80211 (none
 /// if something else woke the system), and a disconnection that woke it is
-/// passed to mac80211.
+/// passed to mac80211. After suspend to RAM, see `op_resume_deep()`.
 unsafe extern "C" fn op_resume(hw: *mut sys::ieee80211_hw) -> c_int {
     // SAFETY: mac80211 callback on our hw.
     unsafe {
         let wlp = hw_to_wlp(hw);
         let wl = &*wlp;
+        let deep = with_dev(wl, |dev| {
+            if !dev.bus.io.wowlan.as_ref().is_some_and(|w| w.deep) {
+                return None;
+            }
+            wowl_deep_disarm(dev, false);
+            let w = dev.bus.io.wowlan.take()?;
+            Some((w.deep_result.unwrap_or_default(), w.ptk, w.triggers.mfp))
+        });
+        if let Some((r, ptk, mfp)) = deep {
+            return op_resume_deep(wl, &r, ptk, mfp);
+        }
         let rekeyed = with_dev(wl, |dev| {
             let io = &mut dev.bus.io;
             let w = io.wowlan.as_mut()?;
@@ -849,6 +1069,50 @@ unsafe extern "C" fn op_resume(hw: *mut sys::ieee80211_hw) -> c_int {
     }
 }
 
+/// After suspend to RAM with the wake microcode: its wake reason to
+/// cfg80211, a lost association to mac80211, and the pairwise key's packet
+/// number past any the microcode used. With management frame protection a
+/// deauthentication or disassociation alone does not end the association:
+/// the microcode does not check that it was protected, so anyone could
+/// have sent it; if the AP did drop the station, it rejects its next
+/// frames and the supplicant's SA query finds out. The device is down
+/// (`b43::b43_wowl_disable()`): 1 has mac80211 start and set it up again,
+/// the association included.
+unsafe fn op_resume_deep(wl: &Wl, r: &b43::WowlResult, ptk: *mut sys::ieee80211_key_conf, mfp: bool) -> c_int {
+    if !r.alive {
+        pr_warn!("WoWLAN: the card lost its power or was reset in suspend to RAM\n");
+    }
+    let woke = r.alive && !b43::wowl_reason_none(r.reason);
+    // SAFETY: a zeroed cfg80211_wowlan_wakeup is a valid "nothing".
+    let mut wakeup: sys::cfg80211_wowlan_wakeup = unsafe { core::mem::zeroed() };
+    wakeup.pattern_idx = -1;
+    let mut lost = 0;
+    if woke {
+        pr_info!("WoWLAN: woken from suspend to RAM by {}\n", format_args!("{}", b43::WowlReason(r.reason)));
+        let why = r.reason;
+        wakeup.magic_pkt = why & b43::WOWL_MAGIC != 0;
+        wakeup.disconnect = why & (b43::WOWL_DIS | b43::WOWL_BCN | b43::WOWL_RETR) != 0;
+        wakeup.eap_identity_req = why & b43::WOWL_EAPID != 0;
+        wakeup.four_way_handshake = why & b43::WOWL_M1 != 0;
+        wakeup.gtk_rekey_failure = why & b43::WOWL_GTK_FAILURE != 0;
+        lost = why & b43::WOWL_LINK_LOST & if mfp { !b43::WOWL_DIS } else { !0 };
+    }
+    // SAFETY: in resume; the vif and the PTK are mac80211's and live.
+    unsafe {
+        if !wl.vif.is_null() {
+            let report = if woke { &raw mut wakeup } else { null_mut() };
+            sys::ieee80211_report_wowlan_wakeup(wl.vif, report, kernel::bindings::GFP_KERNEL);
+            if lost != 0 {
+                sys::ieee80211_resume_disconnect(wl.vif);
+            }
+        }
+        if r.alive && !ptk.is_null() && r.tx_pn > 0 {
+            AtomicI64::from_ptr(addr_of_mut!((*ptk).tx_pn.counter)).fetch_max(r.tx_pn as i64 - 1, Ordering::SeqCst);
+        }
+    }
+    1
+}
+
 unsafe extern "C" fn op_set_wakeup(hw: *mut sys::ieee80211_hw, enabled: bool) {
     // SAFETY: mac80211 callback on our hw; the device is bound.
     unsafe { sys::device_set_wakeup_enable(addr_of_mut!((*hw_to_wl(hw).pdev).dev), enabled) };
@@ -917,6 +1181,9 @@ static mut WOWLAN: MaybeUninit<sys::wiphy_wowlan_support> = MaybeUninit::zeroed(
 // ---------------------------------------------------------------------------
 
 const FW_NAMES: [&kernel::str::CStr; 3] = [c"b43/ucode42.fw", c"b43/ac1initvals42.fw", c"b43/ac1bsinitvals42.fw"];
+/// Optional: wake on WLAN in suspend to RAM (`tools/wake-firmware.py`).
+const WAKE_FW_NAMES: [&kernel::str::CStr; 4] =
+    [c"b43/ucode42_wowl.fw", c"b43/ucode42_aeswake.fw", c"b43/wakeac1initvals42.fw", c"b43/wakeac1bsinitvals42.fw"];
 
 unsafe fn fw_slice(fw: *const sys::firmware) -> &'static [u8] {
     // SAFETY: the firmware is released only after the device stops.
@@ -945,7 +1212,9 @@ unsafe fn probe(pdev: *mut sys::pci_dev, out: &mut *mut Wl) -> Result {
             txq: KBox::pin_init(new_spinlock_irq!(TxRing { skb: [null_mut(); TX_RING], head: 0, len: 0 }), GFP_KERNEL)?,
             tx_work: core::mem::zeroed(),
             periodic_work: core::mem::zeroed(),
+            restart_work: core::mem::zeroed(),
             fw: [null_mut(); 3],
+            wake_fw: [null_mut(); 4],
             channels: core::mem::zeroed(),
             channels_5ghz: core::mem::zeroed(),
             rates: core::mem::zeroed(),
@@ -956,6 +1225,7 @@ unsafe fn probe(pdev: *mut sys::pci_dev, out: &mut *mut Wl) -> Result {
         let wl = KBox::into_raw(KBox::new(w, GFP_KERNEL)?);
         *out = wl;
         sys::init_work_with_key(addr_of_mut!((*wl).tx_work), Some(tx_work), false, c"bcm4360_tx".as_ptr(), null_mut());
+        sys::init_work_with_key(addr_of_mut!((*wl).restart_work), Some(restart_work), false, c"bcm4360_restart".as_ptr(), null_mut());
         // INIT_DELAYED_WORK()
         let pw = addr_of_mut!((*wl).periodic_work);
         sys::init_work_with_key(addr_of_mut!((*pw).work), Some(periodic_work), false, c"bcm4360_pwork".as_ptr(), null_mut());
@@ -996,6 +1266,9 @@ unsafe fn probe(pdev: *mut sys::pci_dev, out: &mut *mut Wl) -> Result {
             pr_err!("bus probe failed: {}\n", e);
             return Err(Error::from_errno(e));
         }
+        if let Some(v) = dev.bus.pcie2_survive_perst_leftover() {
+            pr_warn!("WoWLAN: PCIe clock control 0x{:08x} left from a suspend to RAM that did not end: cleared\n", v);
+        }
         let Some(core) = dev.bus.find_core(BCMN_CORE_80211) else {
             pr_err!("no 802.11 core\n");
             return Err(ENODEV);
@@ -1004,6 +1277,9 @@ unsafe fn probe(pdev: *mut sys::pci_dev, out: &mut *mut Wl) -> Result {
         let err = b43::b43_probe(dev);
         if err != 0 {
             pr_err!("core attach failed: {}\n", err);
+            if dev.bus.wedged {
+                pr_err!("The chip is wedged: reset the PCI device (its sysfs `reset`) or the system\n");
+            }
             return Err(Error::from_errno(err));
         }
 
@@ -1020,6 +1296,25 @@ unsafe fn probe(pdev: *mut sys::pci_dev, out: &mut *mut Wl) -> Result {
         dev.fw.ucode = fw_slice((*wl).fw[0]);
         dev.fw.initvals = fw_slice((*wl).fw[1]);
         dev.fw.initvals_band = fw_slice((*wl).fw[2]);
+        for (i, name) in WAKE_FW_NAMES.iter().enumerate() {
+            let mut fw: *const sys::firmware = null_mut();
+            if sys::request_firmware_direct(&mut fw, name.as_char_ptr().cast(), pdevp) == 0 {
+                (*wl).wake_fw[i] = fw;
+            }
+        }
+        let slice = |fw: *const sys::firmware| if fw.is_null() { &[][..] } else { fw_slice(fw) };
+        dev.wowl_fw = b43::WakeFirmware {
+            ucode: slice((*wl).wake_fw[0]),
+            ucode_aes: slice((*wl).wake_fw[1]),
+            initvals: slice((*wl).wake_fw[2]),
+            initvals_band: slice((*wl).wake_fw[3]),
+        };
+        if dev.wowl_fw.ok() {
+            pr_info!("WoWLAN: wake microcode found: wake on WLAN in suspend to RAM\n");
+        } else if (*wl).wake_fw.iter().any(|f| !f.is_null()) {
+            pr_warn!("WoWLAN: wake microcode incomplete or damaged: wake on WLAN in suspend to idle only\n");
+            dev.wowl_fw = b43::WakeFirmware::default();
+        }
 
         // mac80211 (b43_wireless_init()).
         let hw = sys::ieee80211_alloc_hw_nm(size_of::<*mut Wl>(), ops(), null_mut());
@@ -1055,7 +1350,8 @@ unsafe fn probe(pdev: *mut sys::pci_dev, out: &mut *mut Wl) -> Result {
         (*ws).pattern_max_len = wow::PATTERN_MAX as c_int;
         (*ws).max_pkt_offset = wow::MAX_PKT_OFFSET as c_int;
         (*wiphy).wowlan = ws;
-        // Waking is the interrupt's, not PCI PME's (op_suspend()).
+        // In suspend to idle the interrupt wakes the system, in suspend to
+        // RAM PCI PME, from the wake microcode (op_suspend()).
         sys::device_set_wakeup_capable(pdevp, true);
         let sprom = dev.bus.sprom;
         let mac = if sprom.et1mac.iter().any(|&b| b != 0) && sprom.et1mac[0] & 1 == 0 { sprom.et1mac } else { sprom.il0mac };
@@ -1146,6 +1442,7 @@ unsafe fn teardown(wl: *mut Wl) {
         }
         sys::cancel_delayed_work_sync(addr_of_mut!(w.periodic_work));
         sys::cancel_work_sync(addr_of_mut!(w.tx_work));
+        sys::cancel_work_sync(addr_of_mut!(w.restart_work));
         while let Some(skb) = w.txq.lock().pop() {
             sys::ieee80211_free_txskb(w.hw, skb);
         }
@@ -1155,9 +1452,14 @@ unsafe fn teardown(wl: *mut Wl) {
                 let _g = w.lock.lock();
                 b43::b43_op_stop(dev);
             }
+            // Left clean for the next probe; teardown() runs in probe or
+            // remove, which hold the device lock.
+            if dev.bus.wedged && chip_reset(dev, true) {
+                pr_info!("The wedged chip was reset\n");
+            }
             sys::vfree(w.dev.cast());
         }
-        for fw in w.fw {
+        for fw in Iterator::chain(w.fw.into_iter(), w.wake_fw) {
             if !fw.is_null() {
                 sys::release_firmware(fw);
             }
@@ -1188,7 +1490,7 @@ unsafe extern "C" fn pci_probe(pdev: *mut sys::pci_dev, _id: *const sys::pci_dev
     // SAFETY: called by the PCI core for our device.
     unsafe {
         if !DRVDATA.is_null() {
-            return -(ENODEV.to_errno());
+            return ENODEV.to_errno();
         }
         let mut wl: *mut Wl = null_mut();
         match probe(pdev, &mut wl) {
@@ -1221,8 +1523,16 @@ unsafe extern "C" fn pci_remove(_pdev: *mut sys::pci_dev) {
 
 /// The device stays in D0 through system sleep: with WoWLAN armed its
 /// radio runs on (op_suspend()), otherwise mac80211 has stopped it. With the
-/// state saved here, the PCI core does not put it in D3hot.
+/// state saved here, the PCI core does not put it in D3hot. With the wake
+/// microcode armed, for suspend to RAM, it does: in D3hot, PME enabled
+/// (pci_prepare_to_sleep()), the card wakes the system.
 unsafe extern "C" fn pci_suspend(dev: *mut sys::device) -> c_int {
+    // SAFETY: DRVDATA is the bound device's from probe to remove.
+    let wl = unsafe { DRVDATA };
+    // SAFETY: as above.
+    if !wl.is_null() && with_dev(unsafe { &*wl }, |d| d.bus.io.wowlan.as_ref().is_some_and(|w| w.deep)) {
+        return 0;
+    }
     // SAFETY: dev is the device of a pci_dev bound to us.
     unsafe { sys::pci_save_state(dev.byte_sub(core::mem::offset_of!(sys::pci_dev, dev)).cast()) }
 }
@@ -1230,7 +1540,9 @@ unsafe extern "C" fn pci_suspend(dev: *mut sys::device) -> c_int {
 /// `bcmn_host_pci_resume()`, after any sleep but suspend to idle with
 /// WoWLAN armed, where the card ran on: suspend to RAM and hibernation cut
 /// its power (in a VM, QEMU resets it), so the bus is set up again before
-/// mac80211 starts the device (`Bus::bus_resume()`).
+/// mac80211 starts the device (`Bus::bus_resume()`). With the wake
+/// microcode the card kept its power: the microcode is stopped first, its
+/// wake reason kept for op_resume() (`wowl_deep_disarm()`).
 unsafe extern "C" fn pci_resume(_dev: *mut sys::device) -> c_int {
     // SAFETY: DRVDATA is the bound device's from probe to remove, which the
     // PCI core does not run during a system sleep.
@@ -1238,10 +1550,18 @@ unsafe extern "C" fn pci_resume(_dev: *mut sys::device) -> c_int {
     if !wl.is_null() {
         // SAFETY: as above.
         with_dev(unsafe { &*wl }, |dev| {
-            if dev.bus.io.wowlan.is_none() {
-                dev.bus.io.unmap();
-                dev.bus.bus_resume();
+            let deep = match dev.bus.io.wowlan.as_ref() {
+                None => false,
+                Some(w) if w.deep => true,
+                Some(_) => return,
+            };
+            dev.bus.io.unmap();
+            // The PM core holds the device lock. Reset, the chip has its
+            // bus set up already.
+            if deep && wowl_deep_disarm(dev, true).is_some_and(|r| r.chip_reset) {
+                return;
             }
+            dev.bus.bus_resume();
         });
     }
     0

@@ -48,6 +48,11 @@ What it does:
   neighbour discovery, ARP).
 - WPA2-PSK with NetworkManager, DHCP and SLAAC, scanning during traffic,
   reconnects, and unloading and reloading while associated.
+- Recovery: when a transmit queue stalls (frames on a DMA ring and no
+  status for 3 s), the microcode panics or a DMA error occurs, the driver
+  stops the device and mac80211 restarts it, association and keys
+  included. Tested by stalling a DMA engine on purpose: back 3.5 s later,
+  still associated.
 - Suspend and resume, and wake on WLAN: the system sleeps (suspend to idle)
   still associated and wakes on a magic packet, any frame for it, packet
   patterns, a disconnection, or an EAP or 4-way handshake from the AP. The
@@ -57,7 +62,10 @@ What it does:
   station reconnects (tested in the VM: suspend to RAM, where QEMU resets
   the card on wake, and hibernation, where one of six restores ended in a
   reset of the VM 10 s later, cause unknown; see
-  [the test record](docs/wowlan-2026-12-23.md)).
+  [the test record](docs/wowlan-2026-12-23.md)). With Broadcom's wake
+  microcode installed, suspend to RAM keeps the station associated and
+  wakes on WLAN too ([Suspend to RAM](#suspend-to-ram); tested in the VM,
+  and on bare metal with a magic packet).
 
 **Not supported** (each a further port of b43-next code):
 - TX A-MSDUs, which b43-next sends; probably the main reason for its 12 %
@@ -80,17 +88,18 @@ What it does:
 
 | Path | What | Lines |
 | --- | --- | --- |
-| `hw/` | The hardware layer, independent of the kernel: the BCMA bus (`bcma/`), the D11 core, AC-PHY, radio 2069, DMA, the TX/RX frame paths and the mac80211 callbacks' hardware side (`b43/`); wake on WLAN: which frames wake the system, and the group key handshake (`wowlan.rs`), with its cryptography (`crypto.rs`). | 25,700, of which 3,000 generated |
-| `linux/` | The kernel side: PCI driver, BAR0 window access, coherent DMA memory, mac80211 registration and callbacks, IRQ thread, TX work, system sleep. | 2,050 |
+| `hw/` | The hardware layer, independent of the kernel: the BCMA bus (`bcma/`), the D11 core, AC-PHY, radio 2069, DMA, the TX/RX frame paths and the mac80211 callbacks' hardware side (`b43/`); wake on WLAN: which frames wake the system, and the group key handshake (`wowlan.rs`), with its cryptography (`crypto.rs`), and the wake microcode for suspend to RAM (`b43/wowl.rs`). | 26,600, of which 3,000 generated |
+| `linux/` | The kernel side: PCI driver, BAR0 window access, coherent DMA memory, mac80211 registration and callbacks, IRQ thread, TX work, system sleep. | 2,400 |
 | `bcm4360.rs` | The module. | |
 | `tools/replay/` | Replays b43-next's recorded register trace against `hw/` (userspace). | 650 |
 | `tools/b43-trace/` | Instruments b43-next and records its register accesses on the card. | |
 | `tools/nettest/` | The network test suite, run from a workstation against the test machine. | |
 | `tools/*.py`, `gen_all.sh` | Regenerate the register constants and plain types from the b43-next headers (`gen_all.sh`); print a C function (`c_fn.py`); convert an ftrace capture (`trace_ops.py`). | |
 | `tools/guest-build.sh` | Copies the tree to the test machine over ssh and builds it there. | |
+| `tools/wake-firmware.py` | Extracts Broadcom's wake-on-WLAN microcode from its Windows driver (`make wake-firmware`). | |
 | `firmware/` | Broadcom's b43 firmware for the card. | |
 | `etc/` | The configuration `make install` puts in `/etc`. | |
-| `docs/` | Test results. | |
+| `docs/` | Test results; the wake microcode's interface. | |
 
 `hw/` keeps b43-next's structure: one Rust function per C function, with
 the same name and a `/// C: file.c:LINE` marker. The C `struct b43_wldev`,
@@ -98,11 +107,11 @@ the same name and a `/// C: file.c:LINE` marker. The C `struct b43_wldev`,
 `mac80211` structures stay in `linux/`; `hw/` sees mirrors of the fields it
 uses.
 
-`unsafe` appears in 134 blocks:
-- 106 in `linux/`. Every call into the kernel's C API and every access to a
+`unsafe` appears in 153 blocks:
+- 125 in `linux/`. Every call into the kernel's C API and every access to a
   structure mac80211 passes in is unsafe to Rust, and the kernel has no
   safe Rust API for mac80211. Each block has a `SAFETY:` comment.
-- 25 in `hw/`, all in 4 of its 28 files:
+- 25 in `hw/`, all in 4 of its 29 files:
   - 17 `zeroed()` constructors of plain-data structs, 16 of them
     generated;
   - 5 accessors of the coherent DMA buffers, which the device writes;
@@ -118,15 +127,17 @@ uses.
 - **Rust crates:** only `core` and the kernel's own crates (`kernel`,
   `pin_init`, `macros`, `ffi`). `tools/replay` is a userspace program with
   no crate dependencies.
-- **Kernel at run time:** the `mac80211` module (with `cfg80211`), and 65
+- **Kernel at run time:** the `mac80211` module (with `cfg80211`), and 72
   C functions of the PCI core, DMA API, interrupts, power management,
-  firmware loader, workqueues, timers, socket buffers and mac80211 (22),
+  firmware loader, workqueues, timers, socket buffers and mac80211 (25),
   plus the kernel crate's formatting code and its `rust_helper_*` shims. Nothing of `b43`,
   `b43-next`, `bcma` or `ssb`.
 - **Firmware:** Broadcom's `b43/ucode42.fw`, `ac1initvals42.fw` and
   `ac1bsinitvals42.fw`, closed binaries that run on the chip's own
   processor, as for b43 and b43-next. They are in
-  [firmware/](firmware/README.md).
+  [firmware/](firmware/README.md). Optionally, for wake on WLAN in suspend
+  to RAM, Broadcom's wake microcode, which `make wake-firmware` extracts
+  from its Windows driver; it is not in the repository.
 
 ## How it was made, and how it is checked
 
@@ -265,20 +276,19 @@ Not supported:
   would have to send the connection's packets itself.
 
 Limits:
-- Suspend to idle only. `cat /sys/power/mem_sleep` must show `[s2idle]`;
-  where the default is `deep`, `echo s2idle > /sys/power/mem_sleep` (until
-  the next boot) or boot with `mem_sleep_default=s2idle`. In suspend to
-  RAM and hibernation the CPUs and the driver stop and the card loses
-  power, so the driver suspends the usual way, disconnected, and the
-  station reconnects after resume: a magic packet did not wake the VM from
-  suspend to RAM. Of systemd's combined modes, suspend-then-hibernate wakes
-  on WLAN until it switches to hibernation, where its first phase is
-  suspend to idle; hybrid-sleep does not: the station disconnects when the
-  image is taken and is not associated when the system then suspends. Waking from there would take the card itself: Broadcom's
-  own drivers load a separate wake-on-WLAN microcode, which b43's firmware
-  does not include, and wake the system through PCIe PME; b43-next has no
-  wake on WLAN to port. Suspend to RAM with standby (`shallow`, ACPI S1)
-  is offered neither by QEMU nor by the test host.
+- Suspend to idle, and suspend to RAM with the wake microcode
+  ([below](#suspend-to-ram)). Without it, `cat /sys/power/mem_sleep` must
+  show `[s2idle]`; where the default is `deep`, `echo s2idle >
+  /sys/power/mem_sleep` (until the next boot) or boot with
+  `mem_sleep_default=s2idle`. Otherwise, in suspend to RAM and
+  hibernation, the CPUs and the driver stop and the card loses power, so
+  the driver suspends the usual way, disconnected, and the station
+  reconnects after resume: a magic packet did not wake the VM from suspend
+  to RAM. Of systemd's combined modes, suspend-then-hibernate wakes on WLAN
+  until it switches to hibernation; hybrid-sleep does not: the station
+  disconnects when the image is taken and is not associated when the
+  system then suspends. Suspend to RAM with standby (`shallow`, ACPI S1) is
+  offered neither by QEMU nor by the test host.
 - NetworkManager takes Wake-on-LAN devices down after every wake to
   recheck them, so it reconnects (8 to 9 s here), to whichever connection
   it picks. With wpa_supplicant alone, the association continues.
@@ -295,3 +305,68 @@ Limits:
 
 Tests: [docs/wowlan-2026-12-23.md](docs/wowlan-2026-12-23.md);
 `tools/nettest/net-test.py --only wowlan` repeats one.
+
+### Suspend to RAM
+
+In suspend to RAM (`deep`, ACPI S3) the CPUs stop and the card's PCIe link
+goes down, so the driver cannot watch the frames. Broadcom's own drivers
+then hand the job to the card: they load a second, wake-on-WLAN microcode,
+which keeps the station associated on its own and wakes the system through
+PCIe PME. This driver does the same when that microcode is installed:
+
+```sh
+make wake-firmware
+sudo make install
+sudo modprobe -r bcm4360 && sudo modprobe bcm4360
+```
+
+`make wake-firmware` downloads Broadcom's Windows driver 7.77.119.0 from
+the Microsoft Update Catalog (4.8 MB; or `DRIVER=` its `.cab` or
+`bcmwl63a.sys`), checks its hash, and writes the four files to
+`firmware/b43/`, as b43-fwcutter does the normal microcode from wl. They
+are Broadcom's and not in this repository. The driver loads them at probe
+("WoWLAN: wake microcode found").
+
+At suspend to RAM, with wake on WLAN armed, the driver then stops the
+device without powering the radio down, loads the wake microcode in place
+of the normal one with the association's keys, and lets the PCI core put
+the card in D3hot with PME enabled. It wakes on:
+
+| Trigger | Wakes on |
+| --- | --- |
+| `magic-packet` | A magic packet for the card's address. |
+| `disconnect` | A deauthentication or disassociation, 8 missed beacons, or the AP restarting (its TSF going back). |
+| `eap-identity-request`, `4way-handshake`, `gtk-rekey-failure` | As in suspend to idle. |
+| `any` | All of the above. |
+
+On resume the driver reads the reason, restarts the card with the normal
+microcode, and mac80211 restores the association as it was, or disconnects
+if the reason says it is gone: a deauthentication or disassociation (not
+under management frame protection, where anyone could have sent it), a
+beacon loss or a failed group key handshake. `iw event` shows the wakeup,
+the kernel log its reason ("woken from suspend to RAM by a magic packet").
+How the microcode is set up: [docs/wake-microcode.md](docs/wake-microcode.md).
+
+Limits, beyond suspend to idle's:
+- Tested mostly in the VM ([docs/wowlan-s3-2026-12-24.md](docs/wowlan-s3-2026-12-24.md)):
+  magic packets (unicast and broadcast), an EAP identity request, a 4-way
+  handshake and a deauthentication woke it with the right reason, and the
+  association continued through QEMU's suspend to RAM; beacon loss and
+  `gtk-rekey-failure` were not tried. VFIO keeps the guest from enabling
+  the card's PME, so libvirt woke the VM. On bare metal, a magic packet
+  woke the test machine from suspend to RAM through the card's PCIe PME
+  (once; its board keeps the slot powered and passes PME on, which not
+  every board does). Five times while
+  the resume was being worked out, an access to the card never completed
+  and the VM's host hung; with the final resume (the chip reset after
+  each wake) it went through 14 suspends without a problem (see the
+  record). If the microcode does not start, the driver suspends the usual
+  way, disconnected.
+- No patterns, and `any` does not wake on data frames. The group key
+  handshake is not answered, and a group key message alone does not wake
+  the system: the AP disconnects the station at its next group key
+  renewal, which wakes the system with `disconnect`.
+- Open networks and CCMP only (the hardware must hold the pairwise key).
+- The card needs power while the system sleeps: the board must keep its
+  slot powered (firmware setup: wake on PCIe devices enabled, ErP off).
+- The radio stays on (about as much power as when the system runs).

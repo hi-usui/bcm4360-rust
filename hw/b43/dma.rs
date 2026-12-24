@@ -158,6 +158,11 @@ pub struct DmaRing {
     pub txst_last_cookie: u16,
     pub txst_last_ba_ssn: u16,
     pub txst_last_next: i32,
+    /// Not in b43-next: the slots freed by TX statuses, and the count and
+    /// ticks the TX watchdog last saw (`b43_dma_tx_watchdog()`).
+    pub tx_freed: u32,
+    pub wd_freed: u32,
+    pub wd_ticks: u8,
 }
 
 impl DmaRing {
@@ -206,6 +211,9 @@ impl DmaRing {
         txst_last_cookie: 0,
         txst_last_ba_ssn: 0,
         txst_last_next: 0,
+        tx_freed: 0,
+        wd_freed: 0,
+        wd_ticks: 0,
     };
 }
 
@@ -464,7 +472,9 @@ pub fn b43_dmacontroller_rx_reset(dev: &mut Dev, mmio_base: u16, type_: Dmatype)
     let stat = if type_ == B43_DMA_64BIT { B43_DMA64_RXSTATUS } else { B43_DMA32_RXSTATUS } as u16;
     b43_write32(dev, mmio_base + ctl, 0);
     if !dma_poll(dev, mmio_base + stat, type_, b43_dma_rx_disabled) {
-        hw_err!("DMA RX reset timed out\n");
+        // Not in b43-next: the engine's state, for what holds it.
+        let (s0, s1) = (b43_read32(dev, mmio_base + stat), b43_read32(dev, mmio_base + stat + 4));
+        hw_err!("DMA RX reset timed out (status 0x{:08x} 0x{:08x})\n", s0, s1);
         return -ENODEV;
     }
     0
@@ -477,7 +487,9 @@ pub fn b43_dmacontroller_tx_reset(dev: &mut Dev, mmio_base: u16, type_: Dmatype)
     dma_poll(dev, mmio_base + stat, type_, b43_dma_tx_quiesced);
     b43_write32(dev, mmio_base + ctl, 0);
     if !dma_poll(dev, mmio_base + stat, type_, b43_dma_tx_disabled) {
-        hw_err!("DMA TX reset timed out\n");
+        // Not in b43-next: the engine's state, for what holds it.
+        let (s0, s1) = (b43_read32(dev, mmio_base + stat), b43_read32(dev, mmio_base + stat + 4));
+        hw_err!("DMA TX reset timed out (status 0x{:08x} 0x{:08x})\n", s0, s1);
         return -ENODEV;
     }
     fsleep(dev, 1000);
@@ -1042,6 +1054,76 @@ fn dma_tx_wake(dev: &mut Dev, r: usize) {
     dev.bus.io.queue_tx_work();
 }
 
+/// Periodic ticks (seconds on the AC-PHY) a TX ring may hold frames
+/// without a status before `b43_dma_tx_watchdog()` takes it as stalled.
+const TX_STALL_TICKS: u8 = 3;
+
+/// A periodic tick of the TX watchdog on `ring`: true once it has held
+/// frames through `TX_STALL_TICKS` ticks with no status freeing any.
+fn tx_stall_tick(ring: &mut DmaRing) -> bool {
+    if !ring.present || !ring.tx || ring.used_slots == 0 || ring.tx_freed != ring.wd_freed {
+        ring.wd_freed = ring.tx_freed;
+        ring.wd_ticks = 0;
+        return false;
+    }
+    ring.wd_ticks = ring.wd_ticks.saturating_add(1);
+    ring.wd_ticks >= TX_STALL_TICKS && !ring.restart_queued
+}
+
+/// Not in b43-next: a TX ring that has held frames through
+/// `TX_STALL_TICKS` periodic ticks without a TX status freeing any has
+/// stalled, and its queue with it. Its state and the DMA engine's go to
+/// the log and the controller is restarted, as for an out-of-order status.
+/// Without a stall it touches no register.
+pub fn b43_dma_tx_watchdog(dev: &mut Dev) {
+    for r in [RING_AC_BK, RING_AC_BE, RING_AC_VI, RING_AC_VO, RING_MCAST] {
+        let ring = &mut dev.dma.ring[r];
+        if !tx_stall_tick(ring) {
+            continue;
+        }
+        ring.restart_queued = true;
+        let first = first_used_slot(ring);
+        let n = tx_frame_slots(ring, first);
+        let token = if n > 0 { ring.meta[((first + n - 1) % ring.nr_slots) as usize].skb } else { 0 };
+        let (index, used, current, stopped, q) = (ring.index, ring.used_slots, ring.current_slot, ring.stopped, ring.queue_prio);
+        let (ctl, txindex) = (b43_dma_read(dev, r, B43_DMA64_TXCTL), b43_dma_read(dev, r, B43_DMA64_TXINDEX));
+        let (status, error) = (b43_dma_read(dev, r, B43_DMA64_TXSTATUS), b43_dma_read(dev, r, B43_DMA64_TXERROR));
+        let macctl = b43_read32(dev, B43_MMIO_MACCTL);
+        let psm = b43_read32(dev, B43_MMIO_PSM_DEBUG);
+        let irq = b43_read32(dev, B43_MMIO_GEN_IRQ_REASON);
+        let mask = b43_read32(dev, B43_MMIO_GEN_IRQ_MASK);
+        let (ampdu, seq) = if token != 0 && token != B43_DMA_PTR_POISON {
+            let info = dev.bus.io.tx_info(token);
+            (info.flags & IEEE80211_TX_CTL_AMPDU != 0, (info.seq_ctrl & 0xfff0) >> 4)
+        } else {
+            (false, 0)
+        };
+        let queue_stopped = (q as usize) < B43_QOS_QUEUE_NUM && dev.tx_queue_stopped[q as usize];
+        hw_err!(
+            "TX stalled on DMA ring {}: {} slots in use from {} to {}, ring {}, queue {} {}; first frame: A-MPDU {}, SN 0x{:03x}; \
+             TXCTL 0x{:08x} TXINDEX 0x{:08x} TXSTATUS 0x{:08x} TXERROR 0x{:08x}; MACCTL 0x{:08x} PSM 0x{:08x} IRQ 0x{:08x} mask 0x{:08x}\n",
+            index,
+            used,
+            first,
+            current,
+            if stopped { "stopped" } else { "running" },
+            q,
+            if queue_stopped { "stopped" } else { "running" },
+            ampdu,
+            seq,
+            ctl,
+            txindex,
+            status,
+            error,
+            macctl,
+            psm,
+            irq,
+            mask
+        );
+        b43_controller_restart(dev, b"TX stall");
+    }
+}
+
 /// C: dma.c:2177 — the slots of the frame that starts at `slot`, 0 if it
 /// does not end within the used ones.
 fn tx_frame_slots(ring: &DmaRing, slot: i32) -> i32 {
@@ -1370,6 +1452,7 @@ fn dma_handle_txstatus_one(dev: &mut Dev, status: &mut Txstatus, a: &mut DmaAmpd
             }
         }
         dev.dma.ring[r].used_slots -= 1;
+        dev.dma.ring[r].tx_freed = dev.dma.ring[r].tx_freed.wrapping_add(1);
         if m.is_last_fragment && skip == 0 {
             break;
         }
@@ -1569,4 +1652,34 @@ pub fn b43_dma_direct_fifo_rx(dev: &mut Dev, engine_index: u32, enable: bool) {
     let type_ = b43_engine_type(dev);
     let mmio_base = b43_dmacontroller_base(type_, engine_index as i32);
     direct_fifo_rx(dev, type_, mmio_base, enable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tx_watchdog_ticks() {
+        let mut ring = Box::new(DmaRing::EMPTY);
+        ring.present = true;
+        ring.tx = true;
+        ring.used_slots = 4;
+        ring.tx_freed = 10;
+        // The first tick takes the count; stalled on the TX_STALL_TICKS-th
+        // tick after it without a status.
+        let ticks: Vec<bool> = (0..=TX_STALL_TICKS).map(|_| tx_stall_tick(&mut ring)).collect();
+        assert_eq!(ticks.last(), Some(&true));
+        assert!(ticks[..ticks.len() - 1].iter().all(|&s| !s));
+        // A status freeing a slot starts the count again.
+        ring.tx_freed += 1;
+        assert!(!tx_stall_tick(&mut ring));
+        assert!(!tx_stall_tick(&mut ring));
+        // Once a restart is queued, no more.
+        ring.restart_queued = true;
+        assert!((0..2 * TX_STALL_TICKS).all(|_| !tx_stall_tick(&mut ring)));
+        // An empty ring never stalls.
+        ring.restart_queued = false;
+        ring.used_slots = 0;
+        assert!((0..2 * TX_STALL_TICKS).all(|_| !tx_stall_tick(&mut ring)));
+    }
 }

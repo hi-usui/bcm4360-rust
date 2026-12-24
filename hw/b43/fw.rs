@@ -10,7 +10,7 @@ use super::*;
 const B43_FW_HDR_LEN: usize = 8;
 
 /// `be32_to_cpu(hdr->size)` of a firmware file.
-fn b43_fw_hdr_size(file: &[u8]) -> u32 {
+pub fn b43_fw_hdr_size(file: &[u8]) -> u32 {
     match file.get(4..8) {
         Some(b) => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
         None => 0,
@@ -18,7 +18,7 @@ fn b43_fw_hdr_size(file: &[u8]) -> u32 {
 }
 
 /// The data after the header.
-fn b43_fw_data(file: &[u8]) -> &[u8] {
+pub fn b43_fw_data(file: &[u8]) -> &[u8] {
     file.get(B43_FW_HDR_LEN..).unwrap_or(&[])
 }
 

@@ -20,6 +20,11 @@ pub enum Level {
 
 pub static mut VERBOSE: u8 = 1;
 
+/// Debug messages are shown (the kernel's `debug` module parameter).
+pub fn debug() -> bool {
+    unsafe { VERBOSE >= 3 }
+}
+
 pub fn log(level: Level, args: fmt::Arguments) {
     let v = unsafe { VERBOSE };
     let show = match level {
@@ -174,6 +179,9 @@ impl Io {
     pub fn pcie_set_readrq(&mut self, _size: u32) -> i32 {
         0
     }
+    pub fn pci_save_state(&mut self) {}
+    pub fn pci_restore_state(&mut self) {}
+    pub fn unmap(&mut self) {}
     pub fn udelay(&mut self, us: u32) {
         self.clock_us += us as u64;
     }

@@ -322,6 +322,10 @@ pub fn b43_bcma_wireless_core_reset(dev: &mut Dev, gmode: bool) {
         flags |= B43_BCMA_IOCTL_GMODE;
     }
     b43_device_enable(dev, flags);
+    // Not in b43-next: the core of a wedged chip is not touched.
+    if dev.bus.wedged {
+        return;
+    }
 
     if dev.chip_id as u32 == bcma::BCMN_CHIP_ID_BCM43142 {
         let hdr = (B43_MMIO_PSM_PHY_HDR - 0x400) / 2;
@@ -360,6 +364,9 @@ pub fn b43_bcma_wireless_core_reset(dev: &mut Dev, gmode: bool) {
 /// C: main.c:2001
 pub fn b43_wireless_core_reset(dev: &mut Dev, gmode: bool) {
     b43_bcma_wireless_core_reset(dev, gmode);
+    if dev.bus.wedged {
+        return;
+    }
 
     // Turn Analog ON, but only if we already know the PHY-type.
     if dev.phy.ops {
@@ -541,9 +548,12 @@ pub fn b43_mac_request_suspend(dev: &mut Dev) -> bool {
             };
             if !suspended {
                 hw_err!("MAC suspend failed\n");
+                // Not in b43-next.
+                dev.mac_unresponsive = true;
                 return false;
             }
         }
+        dev.mac_unresponsive = false;
     }
     true
 }
@@ -1669,6 +1679,7 @@ pub fn setup_struct_wldev_for_init(dev: &mut Dev) {
     }
 
     dev.mac_suspended = 1;
+    dev.mac_unresponsive = false;
 
     // Noise calculation context
     dev.noisecalc = NoiseCalculation::default();
@@ -1763,10 +1774,18 @@ pub fn b43_wireless_core_exit(dev: &mut Dev) {
     }
 
     b43_set_status(dev, B43_STAT_UNINIT);
+    // Not in b43-next: past a microcode that does not answer, the core is
+    // reset without the PHY's shutdown (`dev.mac_unresponsive`).
+    let phy_down = !dev.mac_unresponsive;
 
     // The AC-PHY goes down before the PSM stops.
     if dev.phy.r#type as u32 == B43_PHYTYPE_AC {
-        b43_chip_exit(dev);
+        if phy_down {
+            b43_chip_exit(dev);
+        } else {
+            b43_phy_exit_untouched(dev);
+            b43_gpio_cleanup(dev);
+        }
     }
 
     // Stop the microcode PSM.
@@ -1780,7 +1799,9 @@ pub fn b43_wireless_core_exit(dev: &mut Dev) {
     if dev.phy.r#type as u32 != B43_PHYTYPE_AC {
         b43_chip_exit(dev);
     }
-    b43_phy_ac_op_switch_analog(dev, false);
+    if phy_down {
+        b43_phy_ac_op_switch_analog(dev, false);
+    }
     b43_beacon_release(dev);
 
     if dev.chip_id as u32 == bcma::BCMN_CHIP_ID_BCM43142 {
@@ -1979,6 +2000,9 @@ pub fn b43_wireless_core_init(dev: &mut Dev) -> i32 {
     if !b43_device_is_enabled(dev) {
         let gmode = dev.phy.gmode;
         b43_wireless_core_reset(dev, gmode);
+        if dev.bus.wedged {
+            return -EIO;
+        }
     }
 
     // Reset all data structures.
@@ -2400,6 +2424,9 @@ pub fn b43_wireless_core_attach(dev: &mut Dev) -> i32 {
     dev.phy.gmode = have_2ghz_phy;
     let gmode = dev.phy.gmode;
     b43_wireless_core_reset(dev, gmode);
+    if dev.bus.wedged {
+        return -EIO;
+    }
 
     // Get the PHY type.
     err = b43_phy_versioning(dev);
@@ -2438,6 +2465,9 @@ pub fn b43_wireless_core_attach(dev: &mut Dev) -> i32 {
     dev.phy.gmode = have_2ghz_phy;
     let gmode = dev.phy.gmode;
     b43_wireless_core_reset(dev, gmode);
+    if dev.bus.wedged {
+        return -EIO;
+    }
 
     err = b43_validate_chipaccess(dev);
     if err == 0 {

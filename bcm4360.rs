@@ -31,7 +31,15 @@ module! {
     description: "Broadcom BCM4360 802.11ac (b43-next port in Rust)",
     license: "GPL",
     alias: ["pci:v000014E4d000043A0sv*sd*bc*sc*i*"],
-    firmware: ["b43/ucode42.fw", "b43/ac1initvals42.fw", "b43/ac1bsinitvals42.fw"],
+    firmware: [
+        "b43/ucode42.fw",
+        "b43/ac1initvals42.fw",
+        "b43/ac1bsinitvals42.fw",
+        "b43/ucode42_wowl.fw",
+        "b43/ucode42_aeswake.fw",
+        "b43/wakeac1initvals42.fw",
+        "b43/wakeac1bsinitvals42.fw",
+    ],
     params: {
         debug: bool {
             default: false,

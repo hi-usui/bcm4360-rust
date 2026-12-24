@@ -13,3 +13,8 @@ linux/kbindings.rs
 tools/replay/target/
 # net-test.py results
 results/
+# Broadcom's wake-on-WLAN microcode (make wake-firmware)
+firmware/b43/ucode42_wowl.fw
+firmware/b43/ucode42_aeswake.fw
+firmware/b43/wakeac1initvals42.fw
+firmware/b43/wakeac1bsinitvals42.fw

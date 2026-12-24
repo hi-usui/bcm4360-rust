@@ -1427,7 +1427,8 @@ pub fn b43_set_pretbtt(dev: &mut Dev) {
 }
 
 /// C: main.c:8951 — ask for a hardware reset.
-// glue: ieee80211_queue_work(&dev->restart_work) when dev.restart_pending.
+// glue: the restart work (C's b43_chip_reset()) is the glue's, which
+// queues it when dev.restart_pending is set (b43_restart_prepare()).
 pub fn b43_controller_restart(dev: &mut Dev, reason: &[u8]) {
     let reason = core::str::from_utf8(reason).unwrap_or("?");
 
