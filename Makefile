@@ -1,52 +1,40 @@
 # SPDX-License-Identifier: GPL-2.0
-#
-#   make [KVER=...] [KSRC=...] [BUILD=...] [B43_NEXT_PHYS=...]
-#        [B43_NEXT_DEBUG=y] [B43_NEXT_DFS=y] [B43_NEXT_CSA=y]
-#   make install          modules, then the modprobe and udev configuration
-#   make uninstall
-#
-# The build itself is in Kbuild.
-
 KVER ?= $(shell uname -r)
-KSRC ?= /lib/modules/$(KVER)/build
-MODDIR := extra/b43-next
+KDIR ?= /lib/modules/$(KVER)/build
+MODDIR := $(DESTDIR)/lib/modules/$(KVER)/extra
+FWDIR := $(DESTDIR)/lib/firmware/b43
+FIRMWARE := firmware/b43/ucode42.fw firmware/b43/ac1initvals42.fw firmware/b43/ac1bsinitvals42.fw
 
-# The objects go to BUILD (MO=); with BUILD= next to the sources
-BUILD ?= $(CURDIR)/build
-EXT := M=$(CURDIR)
-ifneq ($(BUILD),)
-EXT += MO=$(abspath $(BUILD))
-endif
+all: rustc-check linux/kbindings.rs
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
-DESTDIR ?=
-MODPROBE_DIR := $(DESTDIR)/etc/modprobe.d
-UDEV_DIR := $(DESTDIR)/usr/lib/udev
+# A Rust module builds only with the rustc its kernel was built with.
+rustc-check:
+	@test -f $(KDIR)/.config || { echo "No kernel build tree at $(KDIR): install the kernel headers"; exit 1; }
+	@grep -q '^CONFIG_RUST=y' $(KDIR)/.config || { echo "The kernel at $(KDIR) is built without Rust support (CONFIG_RUST)"; exit 1; }
+	@want=$$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="\(.*\)"/\1/p' $(KDIR)/.config); \
+	have=$$(rustc --version 2>/dev/null); \
+	[ "$$want" = "$$have" ] || { echo "The kernel was built with '$$want', but rustc is '$$have'"; exit 1; }
 
-all: modules
+linux/kbindings.rs: linux/kbindings.h linux/gen_bindings.sh
+	KDIR=$(KDIR) linux/gen_bindings.sh $@
 
-modules:
-	$(MAKE) -C $(KSRC) $(EXT) modules
+# The module, the firmware, and the blacklist that leaves the BCM4360 to
+# bcm4360. A different firmware file already installed is kept as <file>.~N~.
+install:
+	@test -f bcm4360.ko || { echo "bcm4360.ko is not built: run make first"; exit 1; }
+	install -Dm644 bcm4360.ko $(MODDIR)/bcm4360.ko
+	install -Dm644 -C --backup=numbered -t $(FWDIR) $(FIRMWARE)
+	install -Dm644 etc/modprobe.d/bcm4360.conf $(DESTDIR)/etc/modprobe.d/bcm4360.conf
+	[ -n "$(DESTDIR)" ] || depmod -a $(KVER)
 
-install: modules install-config
-	$(MAKE) -C $(KSRC) $(EXT) INSTALL_MOD_DIR=$(MODDIR) modules_install
-	depmod -a $(KVER)
-
-install-config:
-	install -D -m 644 modprobe.d/b43-next.conf $(MODPROBE_DIR)/b43-next.conf
-	install -D -m 644 udev/70-b43-next.rules $(UDEV_DIR)/rules.d/70-b43-next.rules
-	install -D -m 755 udev/b43-next-bind $(UDEV_DIR)/b43-next-bind
-
+# The firmware stays: other b43 drivers use it.
 uninstall:
-	rm -rf /lib/modules/$(KVER)/$(MODDIR)
-	depmod -a $(KVER)
-	rm -f $(MODPROBE_DIR)/b43-next.conf
-	rm -f $(UDEV_DIR)/rules.d/70-b43-next.rules $(UDEV_DIR)/b43-next-bind
+	rm -f $(MODDIR)/bcm4360.ko $(DESTDIR)/etc/modprobe.d/bcm4360.conf
+	[ -n "$(DESTDIR)" ] || depmod -a $(KVER)
 
-# An in-tree build's objects too: the kernel refuses MO= next to them
 clean:
-	$(MAKE) -C $(KSRC) M=$(CURDIR) clean
-ifneq ($(BUILD),)
-	[ ! -d $(BUILD) ] || $(MAKE) -C $(KSRC) $(EXT) clean
-endif
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
+	rm -f linux/kbindings.rs
 
-.PHONY: all modules install install-config uninstall clean
+.PHONY: all rustc-check install uninstall clean

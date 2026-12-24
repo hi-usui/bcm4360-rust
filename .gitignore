@@ -1,9 +1,15 @@
-/build/
+# Kernel module build outputs
 *.o
 *.ko
 *.mod
 *.mod.c
-.*.cmd
+*.cmd
 Module.symvers
 modules.order
-__pycache__/
+.tmp_versions/
+# Generated from the running kernel's headers (make)
+linux/kbindings.rs
+# tools/replay build and the decompressed trace
+tools/replay/target/
+# net-test.py results
+results/

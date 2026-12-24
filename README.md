@@ -1,200 +1,297 @@
-# b43-next
+# BCM4360 Rust driver
 
-The `b43` driver for Broadcom's softmac 802.11 cores, out of tree, with its
-own copies of the `ssb` and `bcma` buses: one module, `b43-next.ko`, that
-loads next to the kernel's `ssb`, `bcma` and `b43` and shares no structure or
-symbol with them, the way Broadcom's `wl` carries its own backplane code.
+A Linux kernel driver for the Broadcom BCM4360 802.11ac chip (BCM94360NG,
+PCI `14e4:43a0`), written in Rust. It is a port of the open-source b43-next
+C driver and its bcma-next bus driver, reduced to the code this card runs.
+This repository's history before the commit "Rust driver for BCM94360NG" is
+b43-next's; the port follows b43-next at commit `0e8094582aef`.
 
-It starts from Linux 6.18's b43, bcma and ssb, and carries the AC-PHY port
-for the BCM4352 and BCM4360 (radio 2069) developed in b43-ac-wip: see
-[`docs/ac-phy.md`](docs/ac-phy.md). It adds the LCN40-PHY of the BCM43142
-(radio 2065), which upstream does not have, and retraces the LCN-PHY of the
-BCM4313 and the LP-PHY of the BCM4312 against wl: see below. The same
-module carries b67 (`b67-next/`), the driver of the 802.11ax cores of the
-BCA SoCs (core rev 130, radio 20704), on bcma-next's host for their
-integrated WLAN.
+## Status
 
-## PHY families
+The driver works as a Wi-Fi station on 2.4 and 5 GHz in an Arch Linux VM
+the card is passed through to, with nothing but `bcm4360.ko` bound to the
+card. It passes the same 35-test network suite as b43-next on both bands
+([tools/nettest/](tools/nettest/), 2026-12-22):
 
-| PHY | tested | state |
-|---|---|---|
-| G | TBT | legacy rates, as upstream |
-| LP | yes | legacy rates on 2.4 GHz, about 19 Mbit/s both ways on the BCM4312 |
-| N | yes | HT, A-MPDUs and A-MSDUs both ways on the BCM43227, BCM43217 and BCM4716/4718; legacy rates on the others, as upstream |
-| HT | yes | HT at 20 and 40 MHz on both bands, A-MPDUs both ways, RX A-MSDUs |
-| LCN | yes | HT20, A-MPDUs both ways, RX A-MSDUs |
-| LCN40 | yes | 2.4 GHz, HT at 20 and 40 MHz (40 MHz TBT), A-MPDUs and A-MSDUs both ways |
-| AC | yes | VHT up to 80 MHz on both bands, A-MPDUs and A-MSDUs both ways; radar channels with `B43_NEXT_DFS=y` |
+| | Rust, 5 GHz | b43-next, 5 GHz | Rust, 2.4 GHz | b43-next, 2.4 GHz |
+| --- | --- | --- | --- | --- |
+| Link | VHT80, 2 streams | VHT80, 2 streams | HT20, 2 streams | HT20, 2 streams |
+| Tests passed | 35/35 | 35/35 | 35/35 | 35/35 (soak re-run) |
+| TCP down / up, Mbit/s | 212 / 252 | 211 / 288 | 27 / 34 | 28 / 27 |
+| Internet down / up, Mbit/s | 196 / 158 | 188 / 200 | 27 / 26 | 26 / 36 |
+| 5-minute soak, TCP | 213 Mbit/s | 207 Mbit/s | 25 Mbit/s | 26 Mbit/s |
 
-TBT: to be tested on hardware. The PHY and radio revisions each family
-takes are in [`docs/driver-status.md`](docs/driver-status.md).
+The full comparison, test by test, is
+[docs/test-results-2026-12-22.md](docs/test-results-2026-12-22.md). The
+internet figures vary with the ISP from run to run. Installed with
+`make install` from a fresh clone, it took the card from b43-next at boot
+and passed the suite again on 5 GHz.
 
-## Building
+What it does:
+- Probes the BCMA bus, boots the 784.2 microcode, brings up the AC-PHY and
+  radio 2069 and calibrates, on both bands, on 20, 40 and 80 MHz channels.
+  The AP's 2.4 GHz BSS runs at 20 MHz (its 20/40 MHz coexistence check
+  falls back because of overlapping neighbours), so 40 MHz was tested on
+  5 GHz with VHT turned off in the station: HT40 on channels 36+40, TCP
+  102 / 99 Mbit/s, as b43-next's 105 / 103
+  ([docs/ht40-and-two-stream-2026-12-22.md](docs/ht40-and-two-stream-2026-12-22.md)).
+- HT and VHT rates both ways (MCS 0-15, VHT-MCS 0-9 on two streams), with
+  rate control fallbacks in the TX header. Two-stream transmission above
+  MCS 3 mostly fails here with both drivers, so rate control sends one
+  stream at high MCS; reception uses both streams.
+- A-MPDUs: block ack sessions both ways. The microcode aggregates; the
+  driver resends MPDUs a block ack missed and sends BlockAckReqs for lost
+  ones. Received A-MSDUs are put back together from their pieces.
+- Hardware CCMP (WEP keys go to the hardware too, untested; TKIP and the
+  other ciphers stay with mac80211). Group keys in hardware are what lets
+  the microcode pass protected multicast and broadcast frames (IPv6
+  neighbour discovery, ARP).
+- WPA2-PSK with NetworkManager, DHCP and SLAAC, scanning during traffic,
+  reconnects, and unloading and reloading while associated.
+- Suspend and resume, and wake on WLAN: the system sleeps (suspend to idle)
+  still associated and wakes on a magic packet, any frame for it, packet
+  patterns, a disconnection, or an EAP or 4-way handshake from the AP. The
+  driver answers the AP's group key rekeying itself meanwhile
+  ([Wake on WLAN](#wake-on-wlan)). Suspend to RAM (`deep`) and hibernation
+  cut the card's power; on resume the driver sets the bus up again and the
+  station reconnects (tested in the VM: suspend to RAM, where QEMU resets
+  the card on wake, and hibernation, where one of six restores ended in a
+  reset of the VM 10 s later, cause unknown; see
+  [the test record](docs/wowlan-2026-12-23.md)).
 
-```sh
-make                       # against the running kernel
-make KVER=6.18.0-1         # or another installed one
-make KSRC=/path/to/build   # or a tree prepared with modules_prepare
-make BUILD=/tmp/b43        # objects there rather than in build/; BUILD= in place
-make B43_NEXT_PHYS=g,ac    # only the G-PHY and the AC-PHY
-```
+**Not supported** (each a further port of b43-next code):
+- TX A-MSDUs, which b43-next sends; probably the main reason for its 12 %
+  higher upload on 5 GHz (not measured separately).
+- Power save, AP/mesh/IBSS and monitor modes, radar detection, TX
+  beamforming (off by default in b43-next too).
+- LEDs and rfkill.
 
-`B43_NEXT_PHYS` lists the PHY families to build, separated by commas or
-spaces: `g`, `lp`, `n`, `ht`, `lcn`, `lcn40`, `ac`, `ax`. By default all of them
-(see [`docs/driver-status.md`](docs/driver-status.md)). The buses
-follow: `g` and `lp` are on SSB, `ht`, `lcn`, `lcn40`, `ac` and `ax` (b67) on BCMA, `n`
-on both, and ssb-next or bcma-next is left out when no family built is on
-it. So `B43_NEXT_PHYS=ac` or `lp` builds one bus, `lcn40,n` or `ht,n` both.
-
-The kernel must be 6.18 or later and have PCI, mac80211 and the CORDIC
-library; MMC adds the SDIO host, MAC80211_LEDS with LEDS_CLASS the LEDs,
-HW_RANDOM the RNG, BMIPS_GENERIC with OF the host of the BCM6362's integrated
-WLAN, OF with `ax` the host of the BCA SoCs' integrated WLAN, and
-BCM47XX_NVRAM, on the Broadcom routers, the board data of boards
-without a SROM. `B43_NEXT_DEBUG=y` builds debugfs and the debug
-messages, and `B43_NEXT_CALSTAT=y` on top of it the calibration statistics:
-`echo 1 > /sys/kernel/debug/b43_next/phy0/cal/enable` starts them, then
-`cal/<calibration>/<entry>` holds what each calibration sampled, evaluated,
-computed and read back, its last value or a ring of the last ones, and
-`cal/all` every entry in the order it was reported. `B43_NEXT_DFS=y`, on a kernel with
-CFG80211_CERTIFICATION_ONUS, lets an AP on the AC-PHY run on radar
-channels (tested on the RT-AC66U B1 only, not a certified detector).
-`B43_NEXT_CSA=y` lets an AP switch channels with channel switch
-announcements (hostapd's `chan_switch`).
-`B43_NEXT_KERNEL_BUS=y` builds the driver alone, on the kernel's bcma and
-ssb instead of its own copies (bcma-next, ssb-next), for the buses the
-kernel has: the cores then come from the kernel's bus, the SoC's own
-included. The default families of a bus the kernel lacks are left out; a
-family given in `B43_NEXT_PHYS` on such a bus stops the build, and so does
-`ax`, which needs bcma-next. What the
-kernel's Kconfig decided for b43, ssb and bcma is decided in
-[`Kbuild`](Kbuild).
-
-Of the 6.18 stable kernels, 6.18.33 to 6.18.38 are not supported: their
-typed allocators take a mandatory GFP and lack `kzalloc_flex()`.
-
-## Installing
-
-```sh
-make install               # the module, then the modprobe and udev files
-make uninstall             # the same files removed
-dkms add .                 # or through DKMS: dkms.conf builds the module
-```
-
-The firmware is b43's, in `/lib/firmware/b43/`, as `b43-fwcutter` writes it,
-and b67's, in `/lib/firmware/b67/`.
-
-On OpenWrt, which has no udev, the `kmod-b43-next` package
-([openwrt/openwrt#26717](https://github.com/openwrt/openwrt/pull/26717))
-installs the module and the firmware, and its init script hands the cards to
-b43-next at boot.
-
-## Next to the kernel's drivers
-
-The buses are `ssb-next` and `bcma-next`, their PCI bridges
-`ssb-next-pci-bridge` and `bcma-next-pci-bridge`; the module's PCI aliases
-are the union of the kernel's two bridges' tables, so it is loaded for the
-same devices. Which driver gets a device is decided by
-`udev/b43-next-bind`, run for every Broadcom PCI device before the kernel's
-bus module is loaded for it: if the module's aliases match the device, it
-sets the device's `driver_override` to one of the two bridges, unbinding the
-kernel's first if it holds the device already (built in, or loaded for
-another one).
-
-`modprobe.d/b43-next.conf` blacklists `b43`: b43-next takes every chip b43
-takes, and both would register the same SDIO driver. The chips brcmsmac
-also drives, the BCM4313 and the BCM4322x, are handed to b43-next too, and
-b43-next drives them whether the kernel has brcmsmac or not
-(`allhwsupport=1`).
-
-`psmclk=1` loads a probe of the PSM's clock before the microcode, at the
-first core init of each device; it takes about 0.2 s. `psmclk=2` loads it in
-the microcode's place and stops every core init there. The results are in
-the kernel log.
-
-## Contributing
-
-Read [`docs/hitchhikers-guide.md`](docs/hitchhikers-guide.md) first: how a
-chip is captured, emulated and compared with the stock driver, and what a
-pull request contains. [`CONTRIBUTING.md`](CONTRIBUTING.md) says where to
-start.
+**Known issues:**
+- Reconnecting takes about 4 s against b43-next's 2: the AP leaves the
+  first DHCP request after association unanswered, though it acknowledges
+  it on the air, and the client repeats it 2 s later. b43-next sees this
+  in 2 of 8 reconnects, the Rust driver every time. The cause is not known.
+- At legacy (non-HT) rates on 2.4 GHz, some uplink frames reached the wired
+  host twice (about as many duplicates as link-layer retries); b43-next did
+  not show this. With HT, which the AP uses, there were none. Not explained
+  yet.
 
 ## Layout
 
+| Path | What | Lines |
+| --- | --- | --- |
+| `hw/` | The hardware layer, independent of the kernel: the BCMA bus (`bcma/`), the D11 core, AC-PHY, radio 2069, DMA, the TX/RX frame paths and the mac80211 callbacks' hardware side (`b43/`); wake on WLAN: which frames wake the system, and the group key handshake (`wowlan.rs`), with its cryptography (`crypto.rs`). | 25,700, of which 3,000 generated |
+| `linux/` | The kernel side: PCI driver, BAR0 window access, coherent DMA memory, mac80211 registration and callbacks, IRQ thread, TX work, system sleep. | 2,050 |
+| `bcm4360.rs` | The module. | |
+| `tools/replay/` | Replays b43-next's recorded register trace against `hw/` (userspace). | 650 |
+| `tools/b43-trace/` | Instruments b43-next and records its register accesses on the card. | |
+| `tools/nettest/` | The network test suite, run from a workstation against the test machine. | |
+| `tools/*.py`, `gen_all.sh` | Regenerate the register constants and plain types from the b43-next headers (`gen_all.sh`); print a C function (`c_fn.py`); convert an ftrace capture (`trace_ops.py`). | |
+| `tools/guest-build.sh` | Copies the tree to the test machine over ssh and builds it there. | |
+| `firmware/` | Broadcom's b43 firmware for the card. | |
+| `etc/` | The configuration `make install` puts in `/etc`. | |
+| `docs/` | Test results. | |
+
+`hw/` keeps b43-next's structure: one Rust function per C function, with
+the same name and a `/// C: file.c:LINE` marker. The C `struct b43_wldev`,
+`b43_wl`, `b43_bus_dev` and `b43_phy` are one `Dev`. The kernel's
+`mac80211` structures stay in `linux/`; `hw/` sees mirrors of the fields it
+uses.
+
+`unsafe` appears in 134 blocks:
+- 106 in `linux/`. Every call into the kernel's C API and every access to a
+  structure mac80211 passes in is unsafe to Rust, and the kernel has no
+  safe Rust API for mac80211. Each block has a `SAFETY:` comment.
+- 25 in `hw/`, all in 4 of its 28 files:
+  - 17 `zeroed()` constructors of plain-data structs, 16 of them
+    generated;
+  - 5 accessors of the coherent DMA buffers, which the device writes;
+  - 3 that build the 65 KB `Dev` in place, too large for the kernel stack.
+- 3 in `bcm4360.rs`: registering the PCI driver and setting the debug flag.
+
+## Dependencies
+
+- **Build:** a kernel built with `CONFIG_RUST`, with its build tree,
+  including the Rust metadata in `rust/` (Arch Linux: `linux-headers`); the
+  rustc the kernel was built with; `bindgen` and libclang; `make`. Tested
+  with 7.3.9-arch1-1, rustc 1.100.1 and bindgen 0.73.2.
+- **Rust crates:** only `core` and the kernel's own crates (`kernel`,
+  `pin_init`, `macros`, `ffi`). `tools/replay` is a userspace program with
+  no crate dependencies.
+- **Kernel at run time:** the `mac80211` module (with `cfg80211`), and 65
+  C functions of the PCI core, DMA API, interrupts, power management,
+  firmware loader, workqueues, timers, socket buffers and mac80211 (22),
+  plus the kernel crate's formatting code and its `rust_helper_*` shims. Nothing of `b43`,
+  `b43-next`, `bcma` or `ssb`.
+- **Firmware:** Broadcom's `b43/ucode42.fw`, `ac1initvals42.fw` and
+  `ac1bsinitvals42.fw`, closed binaries that run on the chip's own
+  processor, as for b43 and b43-next. They are in
+  [firmware/](firmware/README.md).
+
+## How it was made, and how it is checked
+
+1. The b43-next driver was instrumented to log every register access, and
+   traced from `insmod` through a 2.4 GHz association and ping
+   ([tools/b43-trace/](tools/b43-trace/)). 381 driver functions ran; their
+   call closure is about 25,000 lines of C.
+2. Those functions were translated mechanically, by the rules in
+   [hw/PORTING.md](hw/PORTING.md).
+3. `tools/replay` runs the Rust code against the trace. Reads return the
+   values the card returned to b43-next, and every write must match in
+   order and value. Two full start/stop cycles of the interface match all
+   157,000 register accesses, through:
+   - probe, firmware upload and core init;
+   - PHY init, channel switch and calibration;
+   - interface, QoS and configuration calls.
+
+   The replay stops at the scan's first channel switch, which depends on
+   noise samples taken in the interrupt thread; the replay does not emulate
+   interrupts yet.
+
+The replay needs Rust (cargo) and `zstd`; it uploads the firmware in
+`firmware/b43/`, as the driver does:
+
+```sh
+tools/replay/run.sh
 ```
-b43-next/            b43
-b67-next/            b67, the 802.11ax cores of the BCA SoCs
-bcma-next/           the bcma files a PCI, BCM6362 or BCA host needs, renamed
-ssb-next/            the ssb files a PCI or SDIO host needs, renamed
-nvram/               the SPROM from the board's NVRAM, for both buses
-include/             the two buses' headers
-kbus/                the bcma-next and ssb-next names on the kernel's buses
-compat/compat.h      included before every source: kernel version differences
-Kbuild, Makefile     the build; dkms.conf, modprobe.d/, udev/ the installation
-scripts/             rename-upstream.sh, for upstream sources and patches
-test/                the test suites; test/README.md
-docs/                technical notes; hitchhikers-guide.md for the method,
-                     ac-phy.md for the AC-PHY port
+
+The DMA rings, TX/RX paths, key installation, block ack sessions, 5 GHz
+operation and kernel glue are not in the trace; they were tested on the
+card with the network suite ([tools/nettest/](tools/nettest/)).
+
+## Install
+
+The kernel must be built with Rust support (`CONFIG_RUST=y`, as Arch
+Linux's is), and the module must be built with the same rustc as the kernel;
+`make` checks both. On Arch Linux:
+
+```sh
+sudo pacman -S --needed base-devel linux-headers rust rust-bindgen clang git
+git clone git@github.com:hi-usui/bcm4360-rust.git
+cd bcm4360-rust
+make
+sudo make install
+sudo reboot
 ```
 
-Upstream fixes come through `scripts/rename-upstream.sh`, which translates a
-patch against `drivers/bcma`, `drivers/ssb`, `drivers/net/wireless/broadcom/b43`
-and their headers into this tree's names and paths.
+`make` generates `linux/kbindings.rs` from the kernel's headers and builds
+`bcm4360.ko`. objtool warns that four functions fall through to the next
+one: each ends in Rust's division-by-zero panic, which objtool does not
+know never returns; the warning is harmless. `make install` installs:
+- the module, in `/lib/modules/<kernel>/extra/`;
+- the firmware, in `/lib/firmware/b43/` (`firmware/`, Broadcom's
+  microcode 784.2, which b43-next runs too); a different file already there
+  is kept as `<file>.~1~`;
+- `/etc/modprobe.d/bcm4360.conf`, which blacklists `b43_next`, `bcma`
+  (b43's bus) and `wl`, the other drivers of this card. udev then loads
+  only bcm4360 for it, by its PCI ID, and systemd does not load the others
+  at boot even when a file in `/etc/modules-load.d` lists them.
 
-## The LCN-PHY
+After the reboot bcm4360 has the card, and NetworkManager (or
+wpa_supplicant) connects as with any Wi-Fi driver.
 
-The BCM4313's (core rev 24, LCN-PHY rev 1, radio 2064), from wl's bus
-traffic on the Compaq CQ57 and from b43-tools' virtual CQ57. Its init
-follows wl's on that board in 98.7% of the PHY and radio operations, its
-channel switch on channels 2 to 13 to within one operation; the virtual
-board's variants, with a FEM among them, score within a point of it: see
-[`test/phy_lcn/README.md`](test/phy_lcn/README.md). What is left is in
-[`docs/lcn-retrace-todo.md`](docs/lcn-retrace-todo.md).
+Without rebooting: `sudo rmmod b43_next b43 bcma wl 2>/dev/null; sudo
+modprobe bcm4360`. `sudo make uninstall` removes the module and the
+blacklist (the firmware stays), and the previous driver gets the card
+again at the next boot. The module is built for one kernel: after a kernel
+update, run `make clean && make && sudo make install` again.
+`modprobe bcm4360 debug=1` prints the hardware layer's debug messages.
 
-- HT20 with A-MPDUs both ways and RX A-MSDUs, as brcmsmac on the same TX
-  header and status.
+Loading the module taints the kernel (`O`, out of tree; `E`, unsigned), as
+any module built outside the kernel's own build does. A kernel that only loads
+signed modules (Secure Boot lockdown, `module.sig_enforce=1`) needs it
+signed with a key it trusts.
 
-## The LCN40-PHY
+`tools/guest-build.sh` builds on a test machine over ssh;
+`tools/nettest/net-test.py --help` describes the network tests.
 
-The BCM43142's (core rev 33, LCN40-PHY rev 3, radio 2065), on 2.4 GHz, from
-wl's bus traffic on the HP 2230 and from b43-tools' virtual chip. Its init,
-channel switch, watchdog and down follow wl's on that board op for op, and
-its calibrations work (RC, temperature and TSSI senses, TX I/Q-LO, PAPD):
-see [`test/phy_lcn40/README.md`](test/phy_lcn40/README.md) and the HP 2230's
-part of [`test/integration/README.md`](test/integration/README.md).
+## Wake on WLAN
 
-| | 20 MHz | 40 MHz |
-|---|---|---|
-| RX | works | to be tested |
-| TX | works | to be tested |
+With wake on WLAN on, the system sleeps (suspend to idle) still associated,
+and a frame that matches a trigger wakes it, in about a second. In
+NetworkManager, for a connection:
 
-- HT with A-MPDUs and A-MSDUs both ways: as an AP with a phone at 20 MHz,
-  about 45 Mbit/s of TCP either way.
-- The board's values: a SPROM of rev 9 or 10; the TX power limits are
-  Linux's regulatory, not wl's locale; a warning on the SROM values b43
-  does not follow (`test/phy_lcn40/README.md`).
-- No Bluetooth coexistence, as on the AC cores.
+```sh
+sudo nmcli connection modify <connection> 802-11-wireless.wake-on-wlan "magic, disconnect"
+sudo nmcli connection up <connection>
+```
 
-## Elsewhere
+or with `sudo iw phy <phy> wowlan enable magic-packet disconnect` (the phy:
+`cat /sys/class/net/<interface>/phy80211/name`), or wpa_supplicant's
+`wowlan_triggers`. Then `systemctl suspend`. The triggers:
 
-- **b43-next-trace-tools**: the capture tools for the stock driver and the
-  decoders the tests use.
-- **b43-next-traces**: the captures and dumps, by family, chip and board.
-- **b43-tools**, branch `vchip`: the virtual chip the integration suite can
-  run the 802.11 core on, and the simulation the LCN and LCN40 PHYs' work
-  leans on: QEMU's `bcm-board` (`qemu/`), which runs `wl` on a capture's
-  replay, and pmap (`pmap/`), the perturbation maps of wl's writes.
+| Trigger | `iw` | NetworkManager | Wakes on |
+| --- | --- | --- | --- |
+| Magic packet | `magic-packet` | `magic` | 6 bytes of 0xFF and the card's address 16 times, anywhere in a data frame, unicast or broadcast: `etherwake <address>` or `wakeonlan <address>` from the LAN. |
+| Disconnect | `disconnect` | `disconnect` | A deauthentication or disassociation from the AP. |
+| Any | `any` | `any` | A data frame addressed to the card (as ethtool's `u`; broadcast and multicast frames, which a LAN sends all the time, do not count), and every trigger below but patterns. The router's checks of the card's address (ARP, neighbour discovery), which follow traffic to it for a while, count too. |
+| Patterns | `patterns [offset+]bytes ...` | - | Up to 8 patterns of 1 to 128 bytes, at offsets up to 1400, in a data frame seen as an Ethernet frame (destination, source, EtherType, payload), whatever its destination; `-` matches any byte. `patterns ff:ff:ff:ff:ff:ff` wakes on broadcasts (ethtool's `b`), `12+08:06` on ARP. |
+| EAP identity request | `eap-identity-request` | `eap-identity-request` | An EAP Request/Identity from the AP: an 802.1X (Enterprise) network authenticating the station again. |
+| 4-way handshake | `4way-handshake` | `4way-handshake` | A 4-way handshake from the AP, which renews the pairwise key. |
+| GTK rekey failure | `gtk-rekey-failure` | `gtk-rekey-failure` | A group key handshake the driver could not answer (below). |
 
-## Not yet
+`iw event` shows what woke the system ("WoWLAN wakeup"), with the frame for
+a magic packet, a pattern or `any`; the driver logs it too.
 
-- The 802.11 cores built into a SoC (BCM5352/5354, BCM4716/4718,
-  BCM5357/5358) on b43-next's own buses: their bus is the kernel's, built
-  in, so they run only with `B43_NEXT_KERNEL_BUS=y` (the BCM4716/4718 on the
-  RT-N16). The two buses need a host that binds to the kernel's core device
-  and leaves ChipCommon, PMU and GPIO to the kernel, as OpenWrt's `wl_glue`
-  does for `wl`.
-- The cores of `b43legacy` (revisions 2 and 4), and the ssb PCMCIA host.
+Group key rekeying: an AP renews its group key every so often (the test AP:
+daily), in a handshake every station must answer or be disconnected. While
+the system sleeps, the driver answers it: it checks the AP's message (MIC
+with the KCK, replay counter), decrypts the new key with the KEK, installs
+it in the hardware and sends the AP the reply under the pairwise key. On
+resume, mac80211 gets the new key and its packet number, and wpa_supplicant
+the new replay counter ("Rekey offload event" in its log). The KCK and KEK
+come from wpa_supplicant after each handshake, on WPA2 and WPA3 networks,
+Personal or Enterprise, with CCMP-128 (tested: WPA2-Personal). The
+cryptography, SHA-1, HMAC, AES-128, AES-CMAC and the AES key wrap, is in
+`hw/crypto.rs`, with no table lookups or branches on secret data. Where the
+driver cannot answer (another cipher, Suite B, a wrong MIC), it wakes the
+system with `gtk-rekey-failure` if armed; otherwise the AP ends up
+disconnecting the station, which `disconnect` wakes on.
 
-## License
+The station stays associated while the system sleeps: the microcode
+receives as usual, and the driver's interrupt thread, which runs on in
+suspend to idle, checks every frame (`hw/wowlan.rs`) and drops it. On a
+protected network only frames the hardware decrypted count, as mac80211
+takes no others (anyone in radio range can send an unprotected one), so the
+cipher must be one the hardware decrypts: CCMP (WPA2, WPA3) or WEP, not
+TKIP or GCMP. EAP and handshake frames count only with the AP's own address
+as their source. Every received frame wakes a CPU briefly.
 
-GPL-2.0, as the kernel sources it comes from; see [`LICENSE`](LICENSE).
+Not supported:
+- `rfkill-release`: the driver has no rfkill.
+- `net-detect`, waking when a known network appears: it would need the
+  driver to scan while mac80211 sleeps.
+- `tcp`, keeping a TCP connection alive and waking on its data: the card
+  would have to send the connection's packets itself.
+
+Limits:
+- Suspend to idle only. `cat /sys/power/mem_sleep` must show `[s2idle]`;
+  where the default is `deep`, `echo s2idle > /sys/power/mem_sleep` (until
+  the next boot) or boot with `mem_sleep_default=s2idle`. In suspend to
+  RAM and hibernation the CPUs and the driver stop and the card loses
+  power, so the driver suspends the usual way, disconnected, and the
+  station reconnects after resume: a magic packet did not wake the VM from
+  suspend to RAM. Of systemd's combined modes, suspend-then-hibernate wakes
+  on WLAN until it switches to hibernation, where its first phase is
+  suspend to idle; hybrid-sleep does not: the station disconnects when the
+  image is taken and is not associated when the system then suspends. Waking from there would take the card itself: Broadcom's
+  own drivers load a separate wake-on-WLAN microcode, which b43's firmware
+  does not include, and wake the system through PCIe PME; b43-next has no
+  wake on WLAN to port. Suspend to RAM with standby (`shallow`, ACPI S1)
+  is offered neither by QEMU nor by the test host.
+- NetworkManager takes Wake-on-LAN devices down after every wake to
+  recheck them, so it reconnects (8 to 9 s here), to whichever connection
+  it picks. With wpa_supplicant alone, the association continues.
+- No wake when the AP disappears without deauthenticating the station.
+- After each wake, mac80211 reports a beacon loss (`iw event`: "CQM event:
+  beacon loss"), as it saw no beacons while the system slept, and probes
+  the AP; the association continues.
+- Any machine on the LAN can wake it, as with any wake on LAN: with a magic
+  packet, a frame that matches a pattern or, with `any`, any frame for it.
+  An AP that passes on EAPOL frames from its LAN with its own address as
+  the source, as the test AP does, lets it trigger `eap-identity-request`,
+  `4way-handshake` and `gtk-rekey-failure` too. No one without the keys can
+  make the driver install a group key.
+
+Tests: [docs/wowlan-2026-12-23.md](docs/wowlan-2026-12-23.md);
+`tools/nettest/net-test.py --only wowlan` repeats one.

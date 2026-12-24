@@ -1,0 +1,18 @@
+[package]
+name = "bcm4360-replay"
+version = "0.1.0"
+edition = "2021"
+description = "Replays a recorded b43-next register trace against the Rust hardware layer"
+publish = false
+
+[[bin]]
+name = "replay"
+path = "src/main.rs"
+
+[profile.dev]
+overflow-checks = false
+opt-level = 1
+
+[profile.release]
+overflow-checks = false
+debug = true
